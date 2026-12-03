@@ -1,0 +1,13 @@
+/build/
+/build-test/
+/chinamp
+*.o
+*.log
+downloads/
+upstream-sources/
+/tests/xdnd-smoke
+/chinamp-sanitized
+/chinamp-ubsan
+
+/build-appimage/
+/dist/

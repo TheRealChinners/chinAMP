@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=chinAMP
+Comment=Play music and edit audio loops
+Exec=chinamp %F
+Icon=chinamp
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+MimeType=audio/mpeg;audio/flac;audio/ogg;audio/opus;audio/x-wav;audio/x-mpegurl;
+StartupWMClass=chinAMP

@@ -1,0 +1,1857 @@
+// chinAMP: independent Linux audio player (MIT). No Winamp source included.
+// X11 GUI + SDL2 audio callback + native biquad EQ + 1024-point FFT, spectrogram and VU meters.
+#define _POSIX_C_SOURCE 200809L
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/Xatom.h>
+#include <X11/keysym.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <complex>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iomanip>
+#include <cassert>
+#include <mutex>
+#include <numeric>
+#include <optional>
+#include <random>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <dlfcn.h>
+#include <cstdint>
+#include <limits>
+#include <tuple>
+#include <deque>
+
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+constexpr int RATE=44100, FFT_N=1024;
+constexpr double PI=3.14159265358979323846;
+constexpr std::array<double,10> FREQ={60,170,310,600,1000,3000,6000,12000,14000,16000};
+static std::string trim(std::string s) {
+    const auto first=s.find_first_not_of(" \r\n\t");
+    if(first==std::string::npos) return {};
+    const auto last=s.find_last_not_of(" \r\n\t");
+    return s.substr(first,last-first+1);
+}
+static std::string lower(std::string s) {
+    for(char &c:s) if(c>='A'&&c<='Z') c=char(c+32);
+    return s;
+}
+static bool audio_file(const fs::path& p) {
+    static const std::array<std::string,13> ext={".mp3",".flac",".ogg",".opus",".wav",".aiff",".aif",".m4a",".aac",".wma",".mp4",".ape",".wv"};
+    const auto e=lower(p.extension().string());
+    return std::find(ext.begin(),ext.end(),e)!=ext.end();
+}
+static std::string home_cfg() {
+    const char* xdg=std::getenv("XDG_CONFIG_HOME");
+    if(xdg&&*xdg) return std::string(xdg)+"/llamadeck";
+    const char* h=std::getenv("HOME");
+    return std::string(h&&*h?h:".")+"/.config/llamadeck";
+}
+static std::string basename(const std::string& f) {
+    return fs::path(f).filename().string();
+}
+// Fork+exec with explicit argument vector, never a shell: filenames cannot inject commands.
+static pid_t spawn(const std::vector<std::string>& cmd, int input, int output) {
+    pid_t pid=fork();
+    if(pid!=0) return pid;
+    if(input>=0 && dup2(input,STDIN_FILENO)<0) _exit(126);
+    if(output>=0 && dup2(output,STDOUT_FILENO)<0) _exit(126);
+    if(input>2) close(input);
+    if(output>2) close(output);
+    std::vector<char*> args;
+    for(const auto& s:cmd) args.push_back(const_cast<char*>(s.c_str()));
+    args.push_back(nullptr);
+    execvp(args[0],args.data());
+    _exit(127);
+}
+static std::string capture(const std::vector<std::string>& cmd) {
+    int pipes[2];
+    if(pipe(pipes)!=0) return {};
+    pid_t child=spawn(cmd,-1,pipes[1]); close(pipes[1]);
+    if(child<0) { close(pipes[0]); return {}; }
+    std::string result;
+    char buf[1024]; ssize_t n=0;
+    while((n=read(pipes[0],buf,sizeof(buf)))>0 && result.size()<1048576) result.append(buf,size_t(n));
+    close(pipes[0]); int status; while(waitpid(child,&status,0)<0 && errno==EINTR){}
+    return result;
+}
+static bool run_wait(const std::vector<std::string>& command){
+    pid_t child=spawn(command,-1,-1);
+    if(child<0)return false;
+    int status=0;
+    while(waitpid(child,&status,0)<0){if(errno!=EINTR)return false;}
+    return WIFEXITED(status)&&WEXITSTATUS(status)==0;
+}
+// Inexpensive loop-end suggestion: compare short waveform segments at A
+// and potential B boundaries. This is similarity search, NOT a BPM detector.
+static double find_matching_loop_end(const std::string& path,double start,double duration){
+    if(duration-start<2.3)return -1;
+    double length=std::min(18.,duration-start);
+    std::ostringstream pos,take;pos<<std::fixed<<std::setprecision(4)<<start;
+    take<<std::fixed<<std::setprecision(4)<<length;
+    auto audio=capture({"ffmpeg","-hide_banner","-loglevel","error","-nostdin",
+        "-ss",pos.str(),"-i",path,"-vn","-sn","-dn","-t",take.str(),
+        "-f","f32le","-ar","8000","-ac","1","pipe:1"});
+    constexpr int SR=8000,N=512;
+    size_t count=audio.size()/sizeof(float);
+    if(count<size_t(2*SR+N))return -1;
+    std::vector<float> samples(count);
+    std::memcpy(samples.data(),audio.data(),count*sizeof(float));
+    double energy_a=0.;for(int i=0;i<N;i++)energy_a+=samples[size_t(i)]*samples[size_t(i)];
+    if(energy_a<0.000001)return -1;
+    double winner=-1e10;size_t best=0;
+    const size_t last=std::min(count-size_t(N),size_t(16*SR));
+    for(size_t index=2*SR;index<=last;index+=80){
+        double dot=0.,energy_b=0.;
+        for(int i=0;i<N;i++){
+            float sample=samples[index+size_t(i)];
+            dot+=samples[size_t(i)]*sample;energy_b+=sample*sample;
+        }
+        if(energy_b<0.000001)continue;
+        double similarity=dot/std::sqrt(energy_a*energy_b);
+        // A quiet sample join also helps prevent a sharp discontinuity.
+        double boundary=std::abs(samples[index]-samples[0]);
+        double score=similarity-.12*boundary;
+        if(score>winner){winner=score;best=index;}
+    }
+    if(best==0 || winner<.15)return -1;
+    return start+double(best)/SR;
+}
+static bool exists_cmd(const char* cmd) {
+    const char* p=std::getenv("PATH"); if(!p) return false;
+    std::stringstream ss(p); std::string dir;
+    while(std::getline(ss,dir,':')) if(access((dir+"/"+cmd).c_str(),X_OK)==0) return true;
+    return false;
+}
+static double duration(const std::string& filename) {
+    auto r=trim(capture({"ffprobe","-v","error","-show_entries","format=duration",
+                         "-of","default=noprint_wrappers=1:nokey=1",filename}));
+    try {double d=std::stod(r);return std::isfinite(d)?std::max(0.0,d):0.0;}
+    catch(...) {return 0.0;}
+}
+// RFC 8089 local file URI subset used by Dolphin/XDND. Remote URIs are rejected.
+static std::optional<std::string> drop_path(std::string uri) {
+    uri=trim(uri);
+    if(uri.rfind("file:",0)==0) {
+        uri.erase(0,5);
+        if(uri.rfind("//",0)==0) {
+            uri.erase(0,2);
+            auto slash=uri.find('/');
+            if(slash==std::string::npos)return std::nullopt;
+            std::string host=lower(uri.substr(0,slash));
+            if(!host.empty()&&host!="localhost")return std::nullopt;
+            uri.erase(0,slash);
+        }
+        std::string decoded;
+        for(size_t i=0;i<uri.size();i++) {
+            if(uri[i]=='%'&&i+2<uri.size()) {
+                auto hex=[](char c)->int{
+                    if(c>='0'&&c<='9')return c-'0';
+                    if(c>='a'&&c<='f')return c-'a'+10;
+                    if(c>='A'&&c<='F')return c-'A'+10;
+                    return -1;
+                };
+                int a=hex(uri[i+1]),b=hex(uri[i+2]);
+                if(a<0||b<0)return std::nullopt;
+                char next=char(a*16+b);
+                if(next=='\0')return std::nullopt;
+                decoded+=next;i+=2;
+            } else decoded+=uri[i];
+        }
+        uri=std::move(decoded);
+    }
+    if(uri.empty()||uri[0]!='/')return std::nullopt;
+    if(uri.find('\0')!=std::string::npos)return std::nullopt;
+    return uri;
+}
+struct AudioMetadata {std::string caption="Audio unknown";int samplerate=0;int bitdepth=0;};
+static AudioMetadata read_metadata(const std::string& file){
+    AudioMetadata info;
+    auto result=capture({"ffprobe","-v","error","-select_streams","a:0",
+        "-show_entries","stream=codec_name,sample_rate,bits_per_raw_sample,bits_per_sample",
+        "-of","default=noprint_wrappers=1",file});
+    std::string codec,raw;int bits=0;
+    std::stringstream lines(result);std::string line;
+    while(std::getline(lines,line)){
+        size_t eq=line.find('=');if(eq==std::string::npos)continue;
+        std::string key=line.substr(0,eq),val=line.substr(eq+1);
+        try{
+            if(key=="codec_name")codec=val;
+            if(key=="sample_rate")info.samplerate=std::stoi(val);
+            if(key=="bits_per_raw_sample"&&val!="N/A")bits=std::stoi(val);
+            if(key=="bits_per_sample"&&val!="N/A"&&bits==0)bits=std::stoi(val);
+        }catch(...){}
+    }
+    info.bitdepth=bits;
+    std::ostringstream display;
+    if(bits>0)display<<bits<<"-bit ";
+    else if(!codec.empty())display<<codec<<" / ";
+    if(info.samplerate>0){
+        double khz=info.samplerate/1000.;
+        if(info.samplerate%1000==0)display<<int(khz);
+        else {display<<std::fixed<<std::setprecision(1)<<khz;}
+        display<<" kHz";
+    }else display<<"unknown rate";
+    info.caption=display.str();return info;
+}
+struct Playlist {
+    std::vector<std::string> files;
+    size_t selected=0, top=0;
+    void add_file(const std::string& input) {
+        std::error_code ec;
+        fs::path path=fs::absolute(fs::u8path(input),ec);
+        if(ec||!fs::exists(path,ec)) return;
+        if(fs::is_directory(path,ec)) {
+            std::vector<std::string> additions;
+            fs::recursive_directory_iterator it(path,fs::directory_options::skip_permission_denied,ec), end;
+            for(;it!=end;it.increment(ec)) {
+                if(ec){ec.clear();continue;}
+                if(it->is_regular_file(ec)&&audio_file(it->path())) additions.push_back(it->path().string());
+            }
+            std::sort(additions.begin(),additions.end());
+            files.insert(files.end(),additions.begin(),additions.end());
+        } else if(lower(path.extension().string())==".m3u"||lower(path.extension().string())==".m3u8") {
+            std::ifstream f(path); std::string line;
+            while(std::getline(f,line)) {
+                line=trim(line);
+                if(line.empty()||line[0]=='#') continue;
+                fs::path entry=fs::u8path(line);
+                if(!entry.is_absolute()) entry=path.parent_path()/entry;
+                // An M3U entry is an audio file, not another playlist.
+                if(fs::is_regular_file(entry,ec)) files.push_back(entry.lexically_normal().string());
+            }
+        } else if(fs::is_regular_file(path,ec) && audio_file(path)) {
+            files.push_back(path.string());
+        }
+    }
+    void remove_selected() {
+        if(files.empty()) return;
+        files.erase(files.begin()+selected);
+        if(selected>=files.size()&&selected) --selected;
+        top=std::min(top,selected);
+    }
+    void save() const {
+        std::error_code ec; fs::create_directories(home_cfg(),ec);
+        std::ofstream f(home_cfg()+"/playlist.m3u8",std::ios::trunc);
+        f<<"#EXTM3U\n";
+        for(const auto& name:files) f<<name<<"\n";
+    }
+    void load() { add_file(home_cfg()+"/playlist.m3u8"); }
+    void ensure_visible(size_t visible) {
+        if(files.empty()) {selected=top=0;return;}
+        selected=std::min(selected,files.size()-1);
+        if(selected<top) top=selected;
+        if(selected-top>=visible) top=selected-(visible?visible-1:0);
+        top=std::min(top, files.size()>visible?files.size()-visible:0);
+    }
+};
+struct Biquad {
+    // Audio EQ Cookbook peaking filter, normalized a0.
+    double b0=1,b1=0,b2=0,a1=0,a2=0,z1=0,z2=0;
+    void set(double hz,double db) {
+        double A=std::pow(10,db/40), w=2*PI*hz/RATE, alpha=std::sin(w)/2.0;
+        double a0=1+alpha/A;
+        b0=(1+alpha*A)/a0; b1=-2*std::cos(w)/a0; b2=(1-alpha*A)/a0;
+        a1=-2*std::cos(w)/a0; a2=(1-alpha/A)/a0;
+    }
+    float process(float in) {
+        double o=b0*in+z1;
+        z1=b1*in-a1*o+z2; z2=b2*in-a2*o;
+        if(std::abs(z1)<1e-25)z1=0;
+        if(std::abs(z2)<1e-25)z2=0;
+        return float(o);
+    }
+};
+// Minimal ABI-compatible subset of SDL2's public audio types.
+// We load the distro's shared SDL2 runtime at run time; no vendored SDL code.
+using AudioCallback=void (*)(void*,unsigned char*,int);
+struct AudioSpec {
+    int frequency;
+    uint16_t format;
+    uint8_t channels, silence;
+    uint16_t samples, padding;
+    uint32_t size;
+    AudioCallback callback;
+    void* userdata;
+};
+class SDL {
+    void* handle=nullptr;
+public:
+    int (*init)(uint32_t)=nullptr;
+    void (*quit_subsystem)(uint32_t)=nullptr;
+    uint32_t (*open)(const char*,int,const AudioSpec*,AudioSpec*,int)=nullptr;
+    void (*close)(uint32_t)=nullptr;
+    void (*pause)(uint32_t,int)=nullptr;
+    const char* (*error)()=nullptr;
+    bool load() {
+        handle=dlopen("libSDL2-2.0.so.0",RTLD_NOW|RTLD_LOCAL);
+        if(!handle) return false;
+        auto get=[this](const char* name){return dlsym(handle,name);};
+        init=reinterpret_cast<decltype(init)>(get("SDL_InitSubSystem"));
+        quit_subsystem=reinterpret_cast<decltype(quit_subsystem)>(get("SDL_QuitSubSystem"));
+        open=reinterpret_cast<decltype(open)>(get("SDL_OpenAudioDevice"));
+        close=reinterpret_cast<decltype(close)>(get("SDL_CloseAudioDevice"));
+        pause=reinterpret_cast<decltype(pause)>(get("SDL_PauseAudioDevice"));
+        error=reinterpret_cast<decltype(error)>(get("SDL_GetError"));
+        if(!init||!quit_subsystem||!open||!close||!pause||!error){dlclose(handle);handle=nullptr;return false;}
+        auto set_hint=reinterpret_cast<int(*)(const char*,const char*)>(get("SDL_SetHint"));
+        // This X11 application does not consume SDL_QUIT events, so SDL must
+        // leave SIGINT/SIGTERM with the standard process handlers.
+        if(set_hint)set_hint("SDL_NO_SIGNAL_HANDLERS","1");
+        if(init(0x10)!=0){std::cerr<<"SDL audio: "<<error()<<"\n";dlclose(handle);handle=nullptr;return false;}
+        return true;
+    }
+    ~SDL(){if(handle){quit_subsystem(0x10);dlclose(handle);}}
+};
+class Engine {
+    static constexpr size_t FIFO=65536, SCOPE_BUFFER=FFT_N*2;
+    SDL sdl;
+    uint32_t device=0;
+    std::thread decode_thread;
+    std::atomic<bool> stopping{false}, paused{false}, complete{false}, running{false};
+    std::atomic<bool> decoder_done{false};
+    std::atomic<pid_t> decoder{0};
+    std::atomic<uint64_t> frames{0};
+    std::array<float,FIFO> pcm{};
+    size_t read_at=0, write_at=0, stored=0;
+    std::mutex pcm_lock;
+    std::array<float,SCOPE_BUFFER> recent{},recent_left{},recent_right{};
+    size_t cursor=0;
+    std::mutex recent_lock;
+    std::atomic<float> meter_l{0.f}, meter_r{0.f};
+    std::atomic<int> pitch_percent{0},speed_percent{0};
+    std::atomic<bool> vinyl_enabled{false};
+    bool adeclick_available=false;
+    bool rubberband_available=false;
+    std::array<Biquad,10> left{},right{};
+    std::array<int,11> old_levels{};
+    bool old_enabled=false;
+    std::string error_text;
+public:
+    std::array<std::atomic<int>,11> eq;
+    std::atomic<int> volume{85};
+    std::atomic<bool> eq_on{true};
+    std::atomic<double> start_offset{0}, track_duration{0};
+    Engine(){for(auto& x:eq)x.store(0);old_levels.fill(999);}
+    ~Engine(){stop();}
+    bool backend_ready() {
+        auto filters=capture({"ffmpeg","-hide_banner","-filters"});
+        rubberband_available=filters.find("rubberband")!=std::string::npos;
+        adeclick_available=filters.find("adeclick")!=std::string::npos;
+        return sdl.load();
+    }
+    bool has_pitch_support() const{return rubberband_available;}
+    bool has_vinyl_support() const{return adeclick_available;}
+    int speed() const{return speed_percent.load();}
+    int set_speed(int amount){return speed_percent.exchange(std::clamp(amount,-15,15));}
+    bool vinyl() const{return vinyl_enabled.load();}
+    void set_vinyl(bool enabled){vinyl_enabled.store(enabled&&adeclick_available);}
+    int pitch() const{return pitch_percent.load();}
+    int set_pitch(int value){return pitch_percent.exchange(std::clamp(value,-15,15));}
+    std::string backend_error() const{return error_text;}
+    bool ended() const{return complete.load();}
+    bool active() const{return running.load();}
+    bool is_paused() const{return paused.load();}
+    double position() const{
+        return start_offset.load()+double(frames.load())/RATE*(1.+speed_percent.load()/100.);
+    }
+    std::array<float,FFT_N> sample_snapshot() {
+        std::lock_guard<std::mutex> g(recent_lock);
+        std::array<float,FFT_N> snapshot{};
+        for(int i=0;i<FFT_N;i++)snapshot[i]=recent[(cursor+SCOPE_BUFFER-FFT_N+i)%SCOPE_BUFFER];
+        return snapshot;
+    }
+    std::array<float,2> meter_snapshot() const {
+        return {meter_l.load(),meter_r.load()};
+    }
+    std::array<std::pair<float,float>,FFT_N> stereo_snapshot(){
+        std::lock_guard<std::mutex> g(recent_lock);
+        std::array<std::pair<float,float>,FFT_N> result{};
+        for(int i=0;i<FFT_N;i++){
+            auto at=(cursor+SCOPE_BUFFER-FFT_N+i)%SCOPE_BUFFER;
+            result[size_t(i)]={recent_left[at],recent_right[at]};
+        }
+        return result;
+    }
+    void pause_toggle() {
+        if(!running.load())return;
+        bool next=!paused.load();paused.store(next);
+        if(device)sdl.pause(device,next?1:0);
+    }
+    void stop() {
+        stopping.store(true);paused.store(false);running.store(false);
+        pid_t pid=decoder.load();if(pid>0)kill(pid,SIGTERM);
+        if(decode_thread.joinable())decode_thread.join();
+        decoder.store(0);
+        if(device){sdl.close(device);device=0;}
+        {std::lock_guard<std::mutex> g(pcm_lock);read_at=write_at=stored=0;}
+        {std::lock_guard<std::mutex> g(recent_lock);recent.fill(0);
+            recent_left.fill(0);recent_right.fill(0);cursor=0;}
+        meter_l.store(0.f);meter_r.store(0.f);
+        complete.store(false);decoder_done.store(false);frames.store(0);
+        old_levels.fill(999);old_enabled=false;
+        left={};right={};
+    }
+    void start(const std::string& file,double seek=0) {
+        stop();if(file.empty())return;
+        stopping.store(false);paused.store(false);
+        frames.store(0);start_offset.store(seek);
+        track_duration.store(duration(file));
+        complete.store(false);decoder_done.store(false);
+        AudioSpec desired{};
+        desired.frequency=RATE;
+        desired.format=0x8120; // AUDIO_F32LSB (IEEE float32 little-endian)
+        desired.channels=2;
+        desired.samples=512; // 11.6ms callback; exact device settings requested
+        desired.callback=&Engine::audio_callback;
+        desired.userdata=this;
+        AudioSpec obtained{};
+        device=sdl.open(nullptr,0,&desired,&obtained,0);
+        if(!device) {
+            error_text=std::string("Audio device: ")+sdl.error();
+            std::cerr<<error_text<<"\n";
+            stopping.store(true);return;
+        }
+        if(obtained.frequency!=RATE||obtained.channels!=2||obtained.format!=0x8120){
+            error_text="SDL2 did not honour requested audio format";
+            sdl.close(device);device=0;stopping.store(true);return;
+        }
+        running.store(true);
+        decode_thread=std::thread([this,file,seek]{decode(file,seek);});
+        sdl.pause(device,0);
+    }
+private:
+    static void audio_callback(void* userdata,unsigned char* stream,int bytes) {
+        auto* self=static_cast<Engine*>(userdata);
+        self->render(reinterpret_cast<float*>(stream),size_t(std::max(0,bytes))/sizeof(float));
+    }
+    void render(float* out,size_t float_count) {
+        std::fill(out,out+float_count,0.f);
+        if(stopping.load()||paused.load()||complete.load())return;
+        size_t n=0;
+        {
+            std::lock_guard<std::mutex> lock(pcm_lock);
+            n=std::min(float_count,stored)&~size_t(1);
+            for(size_t i=0;i<n;i++){out[i]=pcm[read_at];read_at=(read_at+1)%FIFO;}
+            stored-=n;
+        }
+        bool enabled=eq_on.load();
+        int settings[11];for(int i=0;i<11;i++)settings[i]=eq[i].load();
+        for(int j=0;j<10;j++)if(settings[j+1]!=old_levels[j+1]||enabled!=old_enabled){
+            left[j].set(FREQ[j],enabled?settings[j+1]:0);
+            right[j].set(FREQ[j],enabled?settings[j+1]:0);
+        }
+        std::copy(settings,settings+11,old_levels.begin());
+        old_enabled=enabled;
+        double pre=std::pow(10.,double(enabled?settings[0]:0)/20.);
+        double gain=volume.load()/100.0*pre;
+        std::array<float,1024> visual{},visual_l{},visual_r{};
+        size_t got=n/2;
+        float max_l=0.f,max_r=0.f;
+        for(size_t i=0;i<got;i++){
+            float l=out[i*2],r=out[i*2+1];
+            for(int k=0;k<10;k++){l=left[k].process(l);r=right[k].process(r);}
+            // Preamp and volume after filters; clamp prevents clipping.
+            l=float(std::clamp(double(l)*gain,-1.0,1.0));
+            r=float(std::clamp(double(r)*gain,-1.0,1.0));
+            out[i*2]=l;out[i*2+1]=r;
+            max_l=std::max(max_l,std::abs(l));max_r=std::max(max_r,std::abs(r));
+            if(i<visual.size()){
+                visual[i]=std::abs(l)>=std::abs(r)?l:r;
+                visual_l[i]=l;visual_r[i]=r;
+            }
+        }
+        // Stereo measurements are taken AFTER the EQ, preamp and volume.
+        // Callback-level attack, 150-250ms-like release via exponential decay.
+        meter_l.store(std::max(max_l,meter_l.load()*0.92f));
+        meter_r.store(std::max(max_r,meter_r.load()*0.92f));
+        if(got){
+            std::lock_guard<std::mutex> lock(recent_lock);
+            for(size_t i=0;i<std::min(got,visual.size());i++){
+                recent[cursor]=visual[i];
+                recent_left[cursor]=visual_l[i];
+                recent_right[cursor]=visual_r[i];
+                cursor=(cursor+1)%SCOPE_BUFFER;
+            }
+        }
+        frames.fetch_add(got);
+        if(n<float_count&&decoder_done.load()) {
+            running.store(false);
+            if(frames.load()>0)complete.store(true);
+        }
+    }
+    void decode(const std::string& file,double seek) {
+        int fds[2];
+        if(pipe(fds)!=0){decoder_done.store(true);return;}
+        for(int fd:fds)fcntl(fd,F_SETFD,FD_CLOEXEC);
+        std::ostringstream off;off<<std::fixed<<seek;
+        std::vector<std::string> args={"ffmpeg","-hide_banner","-loglevel","error","-nostdin",
+            "-ss",off.str(),"-i",file,"-vn","-sn","-dn"};
+        std::vector<std::string> stages;
+        if(vinyl_enabled.load()&&adeclick_available)
+            stages.push_back("adeclick=window=55:overlap=75:arorder=2:threshold=3:burst=2");
+        const int speed=speed_percent.load();
+        if(speed!=0){
+            // Deck-speed effect: changing sample rate affects BOTH pitch
+            // and duration. Restore 44.1kHz only after the rate trick.
+            double factor=1.+speed/100.;
+            char rate[110];std::snprintf(rate,sizeof(rate),"asetrate=%.2f",RATE*factor);
+            stages.push_back("aresample=44100");
+            stages.push_back(rate);
+            stages.push_back("aresample=44100");
+        }
+        const int pitch=pitch_percent.load();
+        if(pitch && rubberband_available){
+            char value[120];
+            std::snprintf(value,sizeof(value),
+                "rubberband=tempo=1:pitch=%.5f:formant=preserved",1.+pitch/100.);
+            stages.push_back(value);
+        }
+        if(!stages.empty()){
+            std::string filters;
+            for(const auto& step:stages){if(!filters.empty())filters+=",";filters+=step;}
+            args.insert(args.end(),{"-af",filters});
+        }
+        args.insert(args.end(),{"-f","f32le","-acodec","pcm_f32le",
+                                "-ar","44100","-ac","2","pipe:1"});
+        pid_t child=spawn(args,-1,fds[1]);
+        close(fds[1]);decoder.store(child);
+        if(child<0){close(fds[0]);decoder_done.store(true);return;}
+        std::array<unsigned char,8192+8> data{};
+        size_t carry=0;
+        while(!stopping.load()) {
+            // 0.37-second maximum decode queue; output still processed live.
+            bool room=false;
+            {
+                std::lock_guard<std::mutex> lock(pcm_lock);
+                room=(FIFO-stored>=8192);
+            }
+            if(!room){std::this_thread::sleep_for(3ms);continue;}
+            ssize_t count=read(fds[0],data.data()+carry,8192);
+            if(count<0&&errno==EINTR)continue;
+            if(count<=0)break;
+            size_t available=carry+size_t(count),valid=available-(available%8);
+            {
+                std::lock_guard<std::mutex> lock(pcm_lock);
+                for(size_t i=0;i<valid;i+=4){
+                    float x;std::memcpy(&x,data.data()+i,sizeof(float));
+                    pcm[write_at]=x;write_at=(write_at+1)%FIFO;
+                }
+                stored+=valid/4;
+            }
+            carry=available-valid;
+            if(carry)std::memmove(data.data(),data.data()+valid,carry);
+        }
+        close(fds[0]);
+        if(stopping.load())kill(child,SIGTERM);
+        int status=0;while(waitpid(child,&status,0)<0&&errno==EINTR){}
+        decoder.store(0);decoder_done.store(true);
+    }
+};
+static std::array<float,24> spectrum(const std::array<float,FFT_N>& samples) {
+    std::array<std::complex<double>,FFT_N> v;
+    for(int i=0;i<FFT_N;i++)v[i]=std::complex<double>(samples[i]*(.5-.5*std::cos(2*PI*i/(FFT_N-1))),0);
+    for(int i=1,j=0;i<FFT_N;i++){
+        int bit=FFT_N>>1;for(;j&bit;bit>>=1)j^=bit;
+        j^=bit;if(i<j)std::swap(v[i],v[j]);
+    }
+    for(int len=2;len<=FFT_N;len<<=1){
+        std::complex<double> wlen=std::polar(1.0,-2*PI/len);
+        for(int i=0;i<FFT_N;i+=len){
+            std::complex<double> w=1;
+            for(int j=0;j<len/2;j++){auto a=v[i+j],b=v[i+j+len/2]*w;
+                v[i+j]=a+b;v[i+j+len/2]=a-b;w*=wlen;}
+        }
+    }
+    std::array<float,24> result{};
+    for(int k=0;k<24;k++) {
+        int lo=std::max(1,int(40*std::pow(450.,double(k)/24)*FFT_N/RATE));
+        int hi=std::min(FFT_N/2-1,int(40*std::pow(450.,double(k+1)/24)*FFT_N/RATE)+1);
+        double peak=0;
+        for(int i=lo;i<=hi;i++)peak=std::max(peak,std::abs(v[i]));
+        result[k]=float(std::clamp((20*std::log10(peak/FFT_N+1e-6)+65)/65,0.0,1.0));
+    }
+    return result;
+}
+
+
+static unsigned long blend_rgb(unsigned long a,unsigned long b,float t){
+    auto ch=[&](int shift,unsigned long v){return int((v>>shift)&255);};
+    int ar=ch(16,a),ag=ch(8,a),ab=ch(0,a);
+    int br=ch(16,b),bg=ch(8,b),bb=ch(0,b);
+    int r=int(ar+(br-ar)*t),g=int(ag+(bg-ag)*t),bl=int(ab+(bb-ab)*t);
+    return (static_cast<unsigned long>(r&255)<<16)|(static_cast<unsigned long>(g&255)<<8)|static_cast<unsigned long>(bl&255);
+}
+struct Theme {
+    unsigned long bg,frame,head,button,hover,txt,dim,green,blue,yellow,bar;
+    unsigned long edge,shadow,metal,glass,cyan,bright,slot,low,accent,red,amber;
+};
+struct App {
+    enum VisualMode { VIS_SCOPE=0, VIS_SPECTRUM=1, VIS_SPECTROGRAM=2, VIS_VU=3, VIS_PHASE=4 };
+    Display* d=nullptr;
+    int screen=0;
+    Window main=0,eq_win=0,list_win=0,focused=0;
+    GC gc=0; XFontStruct* font=nullptr;XFontSet font_set=nullptr;
+    Atom wm_delete=0;
+    Theme t{};
+    Engine engine;
+    Playlist playlist;
+    bool alive=true, show_eq=true, show_list=true, shuffle=false;
+    bool dragging_eq=false,dragging_pitch=false,dragging_speed=false;
+    int speed_preview=0;
+    AudioMetadata current_meta{};
+    bool loop_enabled=false,loop_a_set=false,loop_b_set=false;
+    double loop_a=0.,loop_b=0.;
+    bool manual_link=false;
+    std::thread export_worker;
+    std::atomic<int> export_status{0}; // 0 idle, 1 running, 2 saved, -1 failed
+    std::string export_name;
+    int pitch_preview=0;
+    int drag_band=0;
+    int mw=520,mh=190,ew=520,eh=257,lw=520,lh=360;
+    int mx=120,my=85,ex=120,ey=298,lx=650,ly=85;
+    std::chrono::steady_clock::time_point last_click{};
+    size_t click_track=size_t(-1), playing_index=size_t(-1);
+    VisualMode visual_mode=VIS_SPECTRUM;
+    std::array<float,24> level{},peak{};
+    std::array<std::array<float,24>,160> spectrogram{};
+    size_t spectrogram_pos=0;
+    std::chrono::steady_clock::time_point last_spectrogram_tick{};
+    std::array<float,2> vu_level{0.f,0.f},vu_peak{0.f,0.f};
+    std::array<unsigned,2> vu_hold{{0,0}};
+    std::array<Pixmap,3> buffers{};
+    std::array<int,3> bufw{},bufh{};
+    bool drop_hover=false;
+    Atom xdnd_aware=0,xdnd_enter=0,xdnd_position=0,xdnd_status=0,xdnd_drop=0;
+    Atom xdnd_leave=0,xdnd_finished=0,xdnd_selection=0,xdnd_action_copy=0;
+    Atom xdnd_type_list=0,uri_list=0,plain_text=0,drop_property=0,incr=0;
+    Window drop_source=0,drop_target=0;
+    Atom drop_type=0;
+    bool drop_incr=false;
+    std::string drop_buffer;
+    std::chrono::steady_clock::time_point last_raise{};
+    Window last_raised=0;
+    std::mt19937 rng{std::random_device{}()};
+    std::string note="Add music or drag files onto the program icon to start";
+    unsigned long color(const char* hex) {
+        XColor exact{},screen_color{};
+        if(XAllocNamedColor(d,DefaultColormap(d,screen),hex,&screen_color,&exact))return screen_color.pixel;
+        return WhitePixel(d,screen);
+    }
+    bool init() {
+        d=XOpenDisplay(nullptr);
+        if(!d) {std::cerr<<"Unable to open X11 display. Run from a graphical session.\n";return false;}
+        screen=DefaultScreen(d);
+        t={color("#181125"),color("#694c91"),color("#251c39"),color("#493068"),
+           color("#7551a3"),color("#faf5ff"),color("#c9b9dd"),color("#ccabff"),
+           color("#65448a"),color("#ffe0a3"),color("#251c39"),
+           color("#956ac7"),color("#130d1e"),color("#805ab2"),color("#191127"),
+           color("#99ddff"),color("#f5eaff"),color("#352649"),
+           color("#211830"),color("#b98af5"),color("#ff8192"),color("#ffbc78")};
+        auto root=RootWindow(d,screen);
+        main=XCreateSimpleWindow(d,root,mx,my,mw,mh,1,t.frame,t.bg);
+        eq_win=XCreateSimpleWindow(d,root,ex,ey,ew,eh,1,t.frame,t.bg);
+        list_win=XCreateSimpleWindow(d,root,lx,ly,lw,lh,1,t.frame,t.bg);
+        XStoreName(d,main,"chinAMP - Player");
+        XStoreName(d,eq_win,"chinAMP - Equalizer");
+        XStoreName(d,list_win,"chinAMP - Playlist");
+        wm_delete=XInternAtom(d,"WM_DELETE_WINDOW",False);
+        for(Window w:{main,eq_win,list_win}) {
+            XSetWMProtocols(d,w,&wm_delete,1);
+            XSelectInput(d,w,ExposureMask|ButtonPressMask|ButtonReleaseMask|
+                         PointerMotionMask|KeyPressMask|StructureNotifyMask|
+                         FocusChangeMask|PropertyChangeMask);
+        }
+        XSizeHints hints{};hints.flags=PMinSize;hints.min_width=480;hints.min_height=185;
+        XSetWMNormalHints(d,main,&hints);
+        hints.min_width=480;hints.min_height=190;XSetWMNormalHints(d,eq_win,&hints);
+        hints.min_width=400;hints.min_height=185;XSetWMNormalHints(d,list_win,&hints);
+        // ICCCM client leader + shared window group for KWin taskbar grouping.
+        Atom leader=XInternAtom(d,"WM_CLIENT_LEADER",False);
+        for(Window w:{main,eq_win,list_win}){
+            XChangeProperty(d,w,leader,XA_WINDOW,32,PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(&main),1);
+            XClassHint class_hint{};
+            class_hint.res_name=const_cast<char*>("chinamp");
+            class_hint.res_class=const_cast<char*>("chinAMP");
+            XSetClassHint(d,w,&class_hint);
+            XWMHints* wm=XAllocWMHints();
+            if(wm){wm->flags=InputHint|WindowGroupHint;wm->input=True;wm->window_group=main;XSetWMHints(d,w,wm);XFree(wm);}
+        }
+        init_dnd();
+        // Minimal purpose-made waveform icon to replace KDE's generic X icon.
+        Atom icon_atom=XInternAtom(d,"_NET_WM_ICON",False);
+        std::array<unsigned long,32*32+2> wmicon{};
+        wmicon[0]=32;wmicon[1]=32;
+        const int waveform[32]={15,15,15,13,9,15,19,11,6,12,22,14,10,5,12,18,
+                               24,14,9,16,20,8,12,17,21,14,12,7,15,15,15,15};
+        for(int y=0;y<32;y++)for(int x=0;x<32;x++){
+            unsigned long pixel=0xff251c39UL;
+            if(x<2||x>=30||y<2||y>=30)pixel=0xff956ac7UL;
+            else if(std::abs(y-waveform[x])<=1)pixel=0xffccabffUL;
+            wmicon[size_t(2+y*32+x)]=pixel;
+        }
+        for(Window w:{main,eq_win,list_win})
+            XChangeProperty(d,w,icon_atom,XA_CARDINAL,32,PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(wmicon.data()),
+                            static_cast<int>(wmicon.size()));
+        gc=XCreateGC(d,main,0,nullptr);
+        font=XLoadQueryFont(d,"9x15bold");
+        if(!font)font=XLoadQueryFont(d,"fixed");
+        if(font) XSetFont(d,gc,font->fid);
+        char** missing=nullptr;int missing_count=0;char* defaults=nullptr;
+        font_set=XCreateFontSet(d,
+            "-*-helvetica-medium-r-normal--14-*-*-*-*-*-*-*,9x15,fixed",
+            &missing,&missing_count,&defaults);
+        if(missing)XFreeStringList(missing);
+        playlist.load();
+        return true;
+    }
+    void show_windows() {
+        // Initialize docking from client origins, including the X11 border.
+        std::tie(mx,my)=root_position(main,mx,my);
+        std::tie(ex,ey)=root_position(eq_win,ex,ey);
+        std::tie(lx,ly)=root_position(list_win,lx,ly);
+
+        frame_extents_atom=XInternAtom(d,"_NET_FRAME_EXTENTS",False);
+        wm_check_atom=XInternAtom(d,"_NET_SUPPORTING_WM_CHECK",False);
+        moveresize_atom=XInternAtom(d,"_NET_MOVERESIZE_WINDOW",False);
+        XSelectInput(d,RootWindow(d,screen),PropertyChangeMask);
+        refresh_window_manager();
+
+        // Accept window moves only once decoder and audio setup has finished.
+        XMapWindow(d,main);
+        XMapWindow(d,eq_win);
+        XMapWindow(d,list_win);
+        XFlush(d);
+    }
+    void fill(Window w,int x,int y,int width,int height,unsigned long c) {
+        if(width<1||height<1)return;
+        XSetForeground(d,gc,c);XFillRectangle(d,w,gc,x,y,unsigned(width),unsigned(height));
+    }
+    void line(Window w,int x1,int y1,int x2,int y2,unsigned long c) {
+        XSetForeground(d,gc,c);XDrawLine(d,w,gc,x1,y1,x2,y2);
+    }
+    int text_width(const std::string& value) const {
+        if(font_set)return Xutf8TextEscapement(font_set,value.c_str(),int(value.size()));
+        if(font)return XTextWidth(font,value.c_str(),int(value.size()));
+        return int(value.size())*8;
+    }
+    std::string fit(const std::string& s,int width) {
+        if(width<=0)return {};
+        if(text_width(s)<=width)return s;
+        if(text_width("...")>width)return {};
+        size_t len=s.size();
+        while(len>0 && text_width(s.substr(0,len)+"...")>width){
+            // Never split a UTF-8 code point.
+            --len;
+            while(len>0 && (static_cast<unsigned char>(s[len])&0xc0)==0x80)--len;
+        }
+        return s.substr(0,len)+"...";
+    }
+    void text(Window w,int x,int y,std::string s,unsigned long c,int available=3000) {
+        s=fit(s,available);
+        XSetForeground(d,gc,c);
+        if(font_set)Xutf8DrawString(d,w,font_set,gc,x,y,s.c_str(),int(s.size()));
+        else XDrawString(d,w,gc,x,y,s.c_str(),int(s.size()));
+    }
+    void outline(Window w,int x,int y,int width,int height,unsigned long c) {
+        if(width<1||height<1)return;
+        XSetForeground(d,gc,c);
+        XDrawRectangle(d,w,gc,x,y,unsigned(width-1),unsigned(height-1));
+    }
+    void button(Window w,int x,int y,int width,int height,const std::string& title,bool highlighted=false) {
+        if(width<8||height<8)return;
+        fill(w,x,y,width,height,highlighted?t.blue:t.button);
+        outline(w,x,y,width,height,highlighted?t.cyan:t.edge);
+        const auto label=fit(title,width-6);
+        int fw=text_width(label);
+        text(w,x+std::max(3,(width-fw)/2),y+height/2+5,label,t.txt,width-6);
+    }
+    void inset(Window w,int x,int y,int width,int height) {
+        fill(w,x,y,width,height,t.glass);
+        outline(w,x,y,width,height,t.frame);
+    }
+    void header(Window w,int width,const std::string& title) {
+        fill(w,0,0,width,27,t.head);
+        fill(w,12,7,3,14,t.accent);
+        line(w,0,26,width-1,26,t.frame);
+        text(w,23,19,title,t.bright,width-105);
+    }
+    void raise_group(Window top) {
+        auto now=std::chrono::steady_clock::now();
+        if(top==last_raised && now-last_raise<110ms)return;
+        last_raise=now;last_raised=top;
+        // Raise every visible peer, then put the clicked/focused window last.
+        for(Window w:{main,eq_win,list_win})
+            if(w!=top&&(w==main||(w==eq_win&&show_eq)||(w==list_win&&show_list)))XRaiseWindow(d,w);
+        XRaiseWindow(d,top);
+    }
+    struct Rect {int x,y,w,h;};
+    struct FrameExtents {int left=1,right=1,top=1,bottom=1;};
+    std::array<FrameExtents,3> frame_extents;
+    Atom frame_extents_atom=0,wm_check_atom=0,moveresize_atom=0;
+    bool managed_windows=false;
+
+    void refresh_window_manager() {
+        Atom type=0;int format=0;unsigned long count=0,remaining=0;unsigned char* data=nullptr;
+        managed_windows=XGetWindowProperty(d,RootWindow(d,screen),wm_check_atom,0,1,False,
+            XA_WINDOW,&type,&format,&count,&remaining,&data)==Success &&
+            type==XA_WINDOW && format==32 && count==1;
+        if(data)XFree(data);
+    }
+    void refresh_frame_extents(int id,Window w) {
+        Atom type=0;int format=0;unsigned long count=0,remaining=0;unsigned char* data=nullptr;
+        FrameExtents extents;
+        if(XGetWindowProperty(d,w,frame_extents_atom,0,4,False,XA_CARDINAL,
+                              &type,&format,&count,&remaining,&data)==Success &&
+           type==XA_CARDINAL && format==32 && count==4 && data){
+            const auto* values=reinterpret_cast<const unsigned long*>(data);
+            extents={int(values[0]),int(values[1]),int(values[2]),int(values[3])};
+        }
+        if(data)XFree(data);
+        frame_extents[size_t(id)]=extents;
+    }
+    Rect rect_of(int id) const {
+        auto [left,right,top,bottom]=frame_extents[size_t(id)];
+        if(id==0)return {mx-left,my-top,mw+left+right,mh+top+bottom};
+        if(id==1)return {ex-left,ey-top,ew+left+right,eh+top+bottom};
+        return {lx-left,ly-top,lw+left+right,lh+top+bottom};
+    }
+
+    // -1 = floating; 0 = attached to main; 1 = attached to EQ.
+    std::array<int,2> dock_parent{{-1,-1}};
+    std::array<std::deque<std::pair<int,int>>,2> requested_positions;
+    std::array<std::chrono::steady_clock::time_point,2> dock_after{};
+    std::pair<int,int> root_position(Window w,int fallback_x,int fallback_y) const {
+        Window child=0;int x=0,y=0;
+        if(XTranslateCoordinates(d,w,RootWindow(d,screen),0,0,&x,&y,&child))
+            return {x,y};
+        return {fallback_x,fallback_y};
+    }
+    std::pair<int,int> configure_position(const XConfigureEvent& event,int x,int y) const {
+        if(event.send_event)return {event.x,event.y}; // ICCCM root-relative client origin.
+        if(!managed_windows)return {event.x+event.border_width,event.y+event.border_width};
+        return root_position(event.window,x,y);
+    }
+    void detect_dock(int id) {
+        if((id==1&&!show_eq)||(id==2&&!show_list))return;
+        int tolerance=16;
+        const char* dpi=XGetDefault(d,"Xft","dpi");
+        if(dpi){try{tolerance=std::clamp(int(std::stod(dpi)/96*16),12,38);}catch(...){}}
+        const Rect peer=rect_of(id);
+        int gap=tolerance+1,parent=-1,dx=0,dy=0;
+        for(int candidate=0;candidate<id;++candidate){
+            if(candidate==1&&!show_eq)continue;
+            const Rect base=rect_of(candidate);
+            const int h_overlap=std::min(base.x+base.w,peer.x+peer.w)-std::max(base.x,peer.x);
+            const int v_overlap=std::min(base.y+base.h,peer.y+peer.h)-std::max(base.y,peer.y);
+            auto consider=[&](int edge_gap,int move_x,int move_y){
+                if(std::abs(edge_gap)>=gap)return;
+                gap=std::abs(edge_gap);parent=candidate;dx=move_x;dy=move_y;
+            };
+            if(h_overlap>=std::min(base.w,peer.w)/3){
+                const int align=std::abs(base.x-peer.x)<=2*tolerance?base.x-peer.x:0;
+                const int below=base.y+base.h-peer.y,above=base.y-peer.y-peer.h;
+                consider(below,align,below);
+                consider(above,align,above);
+            }
+            if(v_overlap>=std::min(base.h,peer.h)/3){
+                const int align=std::abs(base.y-peer.y)<=2*tolerance?base.y-peer.y:0;
+                const int right=base.x+base.w-peer.x,left=base.x-peer.x-peer.w;
+                consider(right,right,align);
+                consider(left,left,align);
+            }
+        }
+        if(parent<0)return;
+        dock_parent[size_t(id-1)]=parent;
+        move_peer(id,dx,dy);
+    }
+    std::pair<int,int> peer_destination(int id) const {
+        const auto& requests=requested_positions[size_t(id-1)];
+        if(!requests.empty())return requests.back();
+        return id==1?std::make_pair(ex,ey):std::make_pair(lx,ly);
+    }
+    void move_peer(int id,int dx,int dy) {
+        if(!dx&&!dy)return;
+        auto [x,y]=peer_destination(id);
+        const int px=x+dx,py=y+dy;
+        Window w=id==1?eq_win:list_win;
+        auto& requests=requested_positions[size_t(id-1)];
+        // A window manager can acknowledge several queued positions during a drag.
+        if(requests.size()>=64)requests.pop_front();
+        requests.emplace_back(px,py);
+        // Move requests use frame coordinates. Cache the decorations so
+        // following a drag only queues a request and never waits for X11.
+        const auto& extents=frame_extents[size_t(id)];
+        if(managed_windows){
+            XEvent request{};
+            request.xclient.type=ClientMessage;
+            request.xclient.window=w;
+            request.xclient.message_type=moveresize_atom;
+            request.xclient.format=32;
+            request.xclient.data.l[0]=NorthWestGravity|(1<<8)|(1<<9)|(2<<12);
+            request.xclient.data.l[1]=px-extents.left;
+            request.xclient.data.l[2]=py-extents.top;
+            XSendEvent(d,RootWindow(d,screen),False,
+                       SubstructureRedirectMask|SubstructureNotifyMask,&request);
+        } else {
+            XMoveWindow(d,w,px-extents.left,py-extents.top);
+        }
+        // Playlist can be attached to EQ even when EQ is moved by the main.
+        if(id==1 && dock_parent[1]==1 && show_list)move_peer(2,dx,dy);
+    }
+    void configure_window(const XConfigureEvent& event) {
+        if(event.window==main){
+            auto [nx,ny]=configure_position(event,mx,my);
+            int dx=nx-mx,dy=ny-my;
+            mx=nx;my=ny;mw=event.width;mh=event.height;
+            if((dx||dy) && show_eq && dock_parent[0]==0)move_peer(1,dx,dy);
+            if((dx||dy) && show_list && dock_parent[1]==0)move_peer(2,dx,dy);
+            if((dx||dy)&&!manual_link){
+                const auto settle=std::chrono::steady_clock::now()+140ms;
+                for(size_t i=0;i<dock_parent.size();++i)
+                    if(dock_parent[i]<0)dock_after[i]=settle;
+            }
+        } else if(event.window==eq_win || event.window==list_win){
+            int id=event.window==eq_win?1:2;
+            auto [nx,ny]=configure_position(event,id==1?ex:lx,id==1?ey:ly);
+            int &px=id==1?ex:lx,&py=id==1?ey:ly;
+            int dx=nx-px,dy=ny-py;
+            if(id==1){ew=event.width;eh=event.height;}
+            else {lw=event.width;lh=event.height;}
+            // A stacking or resize notification may arrive while a move is pending.
+            // Compare with the last observed position before treating it as a drag.
+            const size_t index=size_t(id-1);
+            auto& requests=requested_positions[index];
+            auto match=std::find(requests.rbegin(),requests.rend(),std::make_pair(nx,ny));
+            if(match==requests.rend()&&managed_windows&&(dx||dy)){
+                match=std::find_if(requests.rbegin(),requests.rend(),[&](const auto& position){
+                    return std::abs(nx-position.first)<=2 && std::abs(ny-position.second)<=2;
+                });
+            }
+            if(match!=requests.rend()){
+                px=nx;py=ny;
+                requests.erase(requests.begin(),match.base());
+                return;
+            }
+            if(!dx&&!dy)return;
+            px=nx;py=ny;
+            requests.clear();
+            dock_parent[index]=-1;
+            if(manual_link)manual_link=false;
+            if(id==1 && dock_parent[1]==1 && show_list)move_peer(2,dx,dy);
+            dock_after[index]=std::chrono::steady_clock::now()+140ms;
+        }
+    }
+    void init_dnd() {
+        auto atom=[this](const char* s){return XInternAtom(d,s,False);};
+        xdnd_aware=atom("XdndAware");xdnd_enter=atom("XdndEnter");
+        xdnd_position=atom("XdndPosition");xdnd_status=atom("XdndStatus");
+        xdnd_drop=atom("XdndDrop");xdnd_leave=atom("XdndLeave");
+        xdnd_finished=atom("XdndFinished");xdnd_selection=atom("XdndSelection");
+        xdnd_action_copy=atom("XdndActionCopy");xdnd_type_list=atom("XdndTypeList");
+        uri_list=atom("text/uri-list");plain_text=atom("text/plain;charset=utf-8");
+        drop_property=atom("CHINAMP_DND_DATA");incr=atom("INCR");
+        long version=5;
+        for(Window w:{main,eq_win,list_win})
+            XChangeProperty(d,w,xdnd_aware,XA_ATOM,32,PropModeReplace,
+                            reinterpret_cast<unsigned char*>(&version),1);
+    }
+    void reply_dnd(Window destination,Atom kind,bool success) {
+        if(!drop_source)return;
+        XEvent reply{};
+        reply.xclient.type=ClientMessage;reply.xclient.display=d;
+        reply.xclient.window=drop_source;reply.xclient.message_type=kind;
+        reply.xclient.format=32;
+        reply.xclient.data.l[0]=long(destination);
+        reply.xclient.data.l[1]=success?1:0;
+        if(kind==xdnd_status) reply.xclient.data.l[4]=success?long(xdnd_action_copy):0;
+        if(kind==xdnd_finished)reply.xclient.data.l[2]=success?long(xdnd_action_copy):0;
+        XSendEvent(d,drop_source,False,NoEventMask,&reply);
+        XFlush(d);
+    }
+    void finish_drop(bool ok) {
+        reply_dnd(drop_target,xdnd_finished,ok);
+        drop_hover=false;drop_source=0;drop_target=0;drop_type=0;
+        drop_incr=false;drop_buffer.clear();
+    }
+    void do_drop(const std::string& data) {
+        size_t old=playlist.files.size();
+        std::stringstream ss(data);std::string line;
+        while(std::getline(ss,line)) {
+            line=trim(line);
+            if(line.empty()||line[0]=='#')continue;
+            auto path=drop_path(line);
+            if(path)playlist.add_file(*path);
+        }
+        if(playlist.files.size()>old) {
+            playlist.selected=old;playlist.ensure_visible(visible());
+            note="Files dropped";
+            if(old==0)start_selected();
+        }
+    }
+    void on_selection(const XSelectionEvent& event) {
+        if(event.selection!=xdnd_selection || event.requestor!=drop_target)return;
+        if(event.property==None){finish_drop(false);return;}
+        Atom actual=0;int fmt=0;unsigned long count=0,remaining=0;
+        unsigned char* data=nullptr;
+        int rc=XGetWindowProperty(d,drop_target,drop_property,0,4*1024*1024,True,
+                AnyPropertyType,&actual,&fmt,&count,&remaining,&data);
+        if(rc!=Success){if(data)XFree(data);finish_drop(false);return;}
+        if(actual==incr) {
+            if(data)XFree(data);
+            drop_incr=true;drop_buffer.clear();return;
+        }
+        bool accepted=fmt==8&&remaining==0&&count<=16*1024*1024;
+        if(accepted){
+            drop_buffer.assign(reinterpret_cast<char*>(data),count);
+            do_drop(drop_buffer);
+        }
+        if(data)XFree(data);
+        finish_drop(accepted);
+    }
+    void on_property(const XPropertyEvent& event) {
+        if(event.window==RootWindow(d,screen)&&event.atom==wm_check_atom){
+            refresh_window_manager();
+            return;
+        }
+        if(event.atom==frame_extents_atom &&
+           (event.window==main||event.window==eq_win||event.window==list_win)){
+            const int id=event.window==main?0:event.window==eq_win?1:2;
+            refresh_frame_extents(id,event.window);
+            return;
+        }
+        if(!drop_incr||event.window!=drop_target||event.atom!=drop_property||
+           event.state!=PropertyNewValue)return;
+        Atom type=0;int format=0;unsigned long count=0,remaining=0;
+        unsigned char* data=nullptr;
+        int rc=XGetWindowProperty(d,drop_target,drop_property,0,4*1024*1024,True,
+                AnyPropertyType,&type,&format,&count,&remaining,&data);
+        if(rc!=Success||format!=8||remaining>0||drop_buffer.size()+count>16*1024*1024){
+            if(data)XFree(data);
+            finish_drop(false);
+            return;
+        }
+        if(count==0){do_drop(drop_buffer);finish_drop(true);}
+        else drop_buffer.append(reinterpret_cast<char*>(data),count);
+        if(data)XFree(data);
+    }
+    void on_dnd(const XClientMessageEvent& event) {
+        if(event.message_type==xdnd_enter) {
+            drop_source=Window(event.data.l[0]);drop_target=event.window;drop_type=0;
+            std::vector<Atom> offered;
+            if(event.data.l[1]&1) {
+                Atom ty;int format;unsigned long count,remaining;unsigned char* mem=nullptr;
+                if(XGetWindowProperty(d,drop_source,xdnd_type_list,0,1024,False,XA_ATOM,
+                      &ty,&format,&count,&remaining,&mem)==Success && mem) {
+                    auto* a=reinterpret_cast<Atom*>(mem);
+                    if(format==32)offered.assign(a,a+count);
+                    XFree(mem);
+                }
+            } else for(int i=2;i<=4;i++)
+                if(event.data.l[i])offered.push_back(Atom(event.data.l[i]));
+            for(Atom a:offered)if(a==uri_list)drop_type=uri_list;
+            if(!drop_type)for(Atom a:offered)if(a==plain_text)drop_type=plain_text;
+            drop_hover=(drop_type!=0);
+        } else if(event.message_type==xdnd_position) {
+            drop_target=event.window;
+            reply_dnd(event.window,xdnd_status,drop_type!=0);
+        } else if(event.message_type==xdnd_leave) {
+            drop_hover=false;drop_source=drop_target=0;drop_type=0;
+        } else if(event.message_type==xdnd_drop) {
+            if(!drop_type){finish_drop(false);return;}
+            Time when=Time(event.data.l[2]);
+            XConvertSelection(d,xdnd_selection,drop_type,drop_property,
+                              event.window,when?when:CurrentTime);
+        }
+    }
+    static std::string stamp(double seconds) {
+        if(!std::isfinite(seconds)||seconds<0)seconds=0;
+        auto n=uint64_t(seconds);
+        char s[64];
+        if(n>=3600)std::snprintf(s,sizeof s,"%llu:%02llu:%02llu",
+            (unsigned long long)(n/3600),(unsigned long long)((n/60)%60),(unsigned long long)(n%60));
+        else std::snprintf(s,sizeof s,"%llu:%02llu",
+            (unsigned long long)(n/60),(unsigned long long)(n%60));
+        return s;
+    }
+    void draw_main(Window w) {
+        fill(w,0,0,mw,mh,t.bg);
+        header(w,mw,"chinAMP  /  Player");
+        button(w,mw-69,3,62,20,manual_link?"FREE":"LINK",manual_link);
+        size_t shown=(engine.active()||engine.ended())&&playing_index<playlist.files.size()
+            ?playing_index:playlist.selected;
+        std::string track=playlist.files.empty()?"Add music from the playlist":
+            basename(playlist.files[std::min(shown,playlist.files.size()-1)]);
+        inset(w,13,34,mw-26,27);
+        text(w,22,53,track,t.txt,mw-44);
+
+        auto meters=engine.meter_snapshot();
+        if(!engine.active()||engine.is_paused())meters={0.f,0.f};
+        for(int i=0;i<2;i++){
+            // dBFS display, -48 dB -> zero, 0 dB -> full. Linear
+            // amplitude was barely visible on normal mastered music.
+            float v=std::clamp(float((20*std::log10(
+                std::max(1e-6f,meters[size_t(i)]))+48.0)/48.0),0.f,1.f);
+            vu_level[i]=v>vu_level[i]?v*.75f+vu_level[i]*.25f:
+                         v*.20f+vu_level[i]*.80f;
+            if(vu_level[i]>=vu_peak[i]){
+                vu_peak[i]=vu_level[i];vu_hold[size_t(i)]=28;
+            } else if(vu_hold[size_t(i)]>0)--vu_hold[size_t(i)];
+            else vu_peak[i]=std::max(vu_level[i],vu_peak[i]-0.012f);
+        }
+
+        int meter_w=28;
+        int viz_left=13,viz_top=67,viz_h=64;
+        int viz_w=std::max(180,mw-272-meter_w);
+        inset(w,viz_left,viz_top,viz_w,viz_h);
+        for(int y=viz_top+7;y<viz_top+viz_h-4;y+=11)
+            line(w,viz_left+4,y,viz_left+viz_w-4,y,t.low);
+        auto samples=engine.sample_snapshot();
+        auto bars=spectrum(samples);
+        for(int i=0;i<24;i++) {
+            float val=std::clamp(bars[i],0.f,1.f);
+            level[i]=val>level[i] ? (val*.82f+level[i]*.18f) :
+                                    (val*.17f+level[i]*.83f);
+            peak[i]=std::max(level[i],peak[i]-.028f);
+        }
+        if(visual_mode==VIS_SCOPE) {
+            int mid=viz_top+viz_h/2,last=mid;
+            line(w,viz_left+4,mid,viz_left+viz_w-4,mid,t.dim);
+            for(int x=0;x<viz_w-8;x++){
+                size_t i=std::min(size_t(FFT_N-1),size_t(x)*FFT_N/size_t(viz_w-8));
+                int y=std::clamp(mid-int(samples[i]*30),viz_top+5,viz_top+viz_h-5);
+                if(x)line(w,viz_left+x+3,last,viz_left+x+4,y,t.green);
+                last=y;
+            }
+        } else if(visual_mode==VIS_SPECTROGRAM) {
+            const auto now=std::chrono::steady_clock::now();
+            if(now-last_spectrogram_tick>=65ms){
+                spectrogram[spectrogram_pos]=bars;
+                spectrogram_pos=(spectrogram_pos+1)%spectrogram.size();
+                last_spectrogram_tick=now;
+            }
+            int usable_h=viz_h-10;
+            for(int x=0;x<viz_w-8;x++){
+                size_t col=(spectrogram_pos + x*spectrogram.size()/size_t(std::max(1,viz_w-8)))%spectrogram.size();
+                for(int b=0;b<24;b++){
+                    // Retain logarithmic-frequency bins. Only colour
+                    // intensity changes: quiet signals fall below the floor.
+                    // Spectral tilt compensates for 1/f music energy: vocals
+                    // and treble don't vanish under bass-dominated tracks.
+                    float tilt=0.26f*float(b)/23.f;
+                    float val=std::clamp((spectrogram[col][b]+tilt-0.27f)/0.53f,0.f,1.f);
+                    val=std::pow(val,1.05f);
+                    int bh=std::max(1,usable_h/24);
+                    int y=viz_top+viz_h-5-(b+1)*bh;
+                    unsigned long colour = val<0.30f ? blend_rgb(t.glass,t.green,val/0.30f) :
+                        val<0.70f ? blend_rgb(t.green,t.amber,(val-0.30f)/0.40f) :
+                                    blend_rgb(t.amber,t.red,(val-0.70f)/0.30f);
+                    fill(w,viz_left+4+x,y,1,std::max(1,bh-1),colour);
+                }
+            }
+        } else if(visual_mode==VIS_VU) {
+            // Two simple analogue-style VU meters.
+            for(int mtr=0;mtr<2;mtr++){
+                int cx=viz_left + viz_w/4 + mtr*(viz_w/2);
+                int cy=viz_top + viz_h - 10;
+                for(int step=0;step<=10;step++){
+                    double ang=(160-step*12)*PI/180.0;
+                    int x1=int(cx+std::cos(ang)*18), y1=int(cy-std::sin(ang)*18);
+                    int x2=int(cx+std::cos(ang)*24), y2=int(cy-std::sin(ang)*24);
+                    line(w,x1,y1,x2,y2,step<7?t.green:(step<9?t.amber:t.red));
+                }
+                fill(w,cx-2,cy-2,5,5,t.metal);
+                double nang=(160-120*vu_level[mtr])*PI/180.0;
+                int nx=int(cx+std::cos(nang)*22), ny=int(cy-std::sin(nang)*22);
+                line(w,cx,cy,nx,ny,t.cyan);
+                text(w,cx-12,cy-28,mtr==0?"L":"R",t.dim,24);
+            }
+        } else if(visual_mode==VIS_PHASE){
+            int cx=viz_left+viz_w/2,cy=viz_top+viz_h/2;
+            line(w,cx,viz_top+5,cx,viz_top+viz_h-5,t.low);
+            line(w,viz_left+5,cy,viz_left+viz_w-5,cy,t.low);
+            auto stereo=engine.stereo_snapshot();
+            float max_amp=0.f;
+            for(const auto& sample:stereo){
+                max_amp=std::max({max_amp,std::abs(sample.first),
+                                 std::abs(sample.second)});
+            }
+            float phase_gain=std::min(12.f,0.85f/std::max(0.06f,max_amp));
+            std::array<XPoint,FFT_N/4> pts{};
+            for(size_t i=0;i<pts.size();i++){
+                auto [l,r]=stereo[i*4];
+                float mid=std::clamp((l+r)*phase_gain*.5f,-1.f,1.f);
+                float side=std::clamp((l-r)*phase_gain*.5f,-1.f,1.f);
+                pts[i].x=short(cx+int(side*(viz_w/2-8)));
+                pts[i].y=short(cy-int(mid*(viz_h/2-7)));
+            }
+            XSetForeground(d,gc,t.green);
+            XDrawPoints(d,w,gc,pts.data(),int(pts.size()),CoordModeOrigin);
+        } else {
+            int bw=std::max(3,(viz_w-12)/24-1);
+            for(int i=0;i<24;i++) {
+                int pieces=std::clamp(int(level[i]*13),0,13);
+                int base_x=viz_left+6+i*((viz_w-12)/24);
+                for(int p=0;p<pieces;p++){
+                    int yy=viz_top+viz_h-6-p*4;
+                    unsigned long c=p<8?t.green:(p<11?t.amber:t.red);
+                    fill(w,base_x,yy,bw,3,c);
+                }
+                int py=viz_top+viz_h-6-int(peak[i]*13)*4;
+                fill(w,base_x,py,bw,2,t.cyan);
+            }
+        }
+
+        const char* vis_name = visual_mode==VIS_SCOPE ? "SCOPE" :
+                               visual_mode==VIS_SPECTROGRAM ? "SPECTRO" :
+                               visual_mode==VIS_VU ? "VU" :
+                               visual_mode==VIS_PHASE ? "STEREO PHASE" : "SPECTRUM";
+        text(w,viz_left+8,viz_top+16,vis_name,t.dim,120);
+
+        const int rx=viz_left+viz_w+13;
+        const int vu_x=mw-meter_w-13;
+        inset(w,rx,viz_top,vu_x-rx-5,36);
+        text(w,rx+7,viz_top+16,stamp(engine.position())+" / "+stamp(engine.track_duration.load()),
+             t.green,vu_x-rx-16);
+        text(w,rx+7,viz_top+31,current_meta.caption,t.dim,vu_x-rx-16);
+        text(w,rx+3,119,"VOL",t.dim,35);
+        const int volx=rx+44,volw=vu_x-volx-5;
+        inset(w,volx,108,volw,15);
+        fill(w,volx+3,111,(volw-6)*engine.volume.load()/100,9,t.green);
+
+        // Always-on stereo peak-hold meters on the right.
+        inset(w,vu_x,viz_top,meter_w,56);
+        for(int ch=0;ch<2;ch++){
+            int bx=vu_x+5+ch*10;
+            fill(w,bx,viz_top+5,7,46,t.slot);
+            int lit=std::clamp(int(vu_level[ch]*11),0,11);
+            for(int s=0;s<lit;s++){
+                int yy=viz_top+47-s*4;
+                unsigned long c=s<7?t.green:(s<9?t.amber:t.red);
+                fill(w,bx,yy,7,3,c);
+            }
+            int py=viz_top+47-int(vu_peak[ch]*11)*4;
+            fill(w,bx-1,py,9,2,t.cyan);
+        }
+        text(w,vu_x+4,viz_top+64,"L R",t.dim,meter_w-8);
+
+        button(w,mw-127,126,54,19,"EQ",show_eq);
+        button(w,mw-67,126,54,19,"PL",show_list);
+        inset(w,13,142,mw-26,12);
+        double dur=engine.track_duration.load();
+        if(dur>0){
+            int progress=int((mw-32)*std::clamp(engine.position()/dur,0.,1.));
+            fill(w,16,145,progress,6,t.green);
+            fill(w,std::clamp(16+progress,16,mw-22),143,5,10,t.metal);
+        }
+        const int buttonw=(mw-26-82-30)/5;
+        int x=13;
+        const std::array<std::string,5> transport={"Prev","Play","Pause","Stop","Next"};
+        for(size_t i=0;i<transport.size();++i){
+            const bool active=engine.active() && (engine.is_paused() ? i==2 : i==1);
+            button(w,x,156,buttonw,28,transport[i],active);
+            x+=buttonw+6;
+        }
+        button(w,x,156,82,28,"SHUFFLE",shuffle);
+    }
+    // Leave one pixel between the slider thumb and the outer track border.
+    static constexpr int adjustment_inset=4;
+    static constexpr int adjustment_travel(int width) {return width-2*adjustment_inset-1;}
+    static int adjustment_value(int mouse_x,int x,int width) {
+        return std::clamp(int(std::lround((mouse_x-x-adjustment_inset)*30.0/
+                                          adjustment_travel(width)))-15,-15,15);
+    }
+    void draw_adjustment(Window w,int x,int y,int width,int height,int value,int label_y,
+                         bool available=true) {
+        const int left=x+adjustment_inset;
+        const int travel=adjustment_travel(width);
+        inset(w,x,y,width,height);
+        fill(w,left,y+height/2-1,travel+1,2,t.metal);
+        const int thumb=left+int(std::lround(travel*(value+15)/30.0));
+        fill(w,thumb-3,y,7,height,available?t.yellow:t.dim);
+        if(available){
+            text(w,left,label_y,"-15%",t.dim);
+            text(w,left+travel-text_width("+15%"),label_y,"+15%",t.dim);
+        } else {
+            text(w,x,label_y,"RUBBERBAND MISSING",t.dim,width);
+        }
+    }
+    void draw_gain_label(Window w,int x,int y,const char* label) {
+        XRectangle ink{0,-9,8,12};
+        if(font_set){
+            XRectangle logical{};
+            Xutf8TextExtents(font_set,label,1,&ink,&logical);
+        } else if(font){
+            int direction=0,ascent=0,descent=0;
+            XCharStruct bounds{};
+            XTextExtents(font,label,1,&direction,&ascent,&descent,&bounds);
+            ink={bounds.lbearing,short(-bounds.ascent),
+                 static_cast<unsigned short>(bounds.rbearing-bounds.lbearing),
+                 static_cast<unsigned short>(bounds.ascent+bounds.descent)};
+        }
+        text(w,x-ink.x-ink.width/2,y-ink.y-ink.height/2,label,t.dim);
+    }
+    void draw_eq(Window w){
+        fill(w,0,0,ew,eh,t.bg);
+        header(w,ew,"chinAMP  /  Equalizer");
+        button(w,11,34,64,24,engine.eq_on.load()?"ON":"OFF",engine.eq_on.load());
+        button(w,80,34,65,24,"FLAT");
+        button(w,150,34,65,24,"BASS");
+        button(w,220,34,65,24,"VOCAL");
+        // Tempo-preserving pitch shift uses FFmpeg's Rubber Band filter.
+        text(w,301,42,"PITCH",t.dim,53);
+        const int px=355,pw=std::max(80,ew-px-17);
+        const int shown=dragging_pitch?pitch_preview:engine.pitch();
+        draw_adjustment(w,px,37,pw,12,shown,61,engine.has_pitch_support());
+        text(w,301,56,(shown>=0?"+":"")+std::to_string(shown)+"%",t.green,53);
+        button(w,11,65,76,23,engine.has_vinyl_support()?
+            (engine.vinyl()?"VINYL ON":"VINYL OFF"):"NO VINYL",engine.vinyl());
+        text(w,99,82,"DECK SPEED",t.dim,107);
+        const int sx=287,sw=std::max(80,ew-sx-17);
+        const int speed=dragging_speed?speed_preview:engine.speed();
+        draw_adjustment(w,sx,69,sw,14,speed,98);
+        text(w,216,82,(speed>0?"+":"")+std::to_string(speed)+"%",t.green,62);
+        inset(w,12,104,ew-24,eh-114);
+        int top=118,bottom=eh-33,range=bottom-top;
+        if(range<30)return;
+        const int left=47,step=(ew-91)/10;
+        for(int j=0;j<11;j++){
+            int x=left+j*step;
+            fill(w,x-3,top,7,range,t.slot);
+            fill(w,x-1,top,3,range,t.edge);
+            line(w,x-8,top+range/2,x+9,top+range/2,t.dim);
+            int value=engine.eq[j].load();
+            int y=top+(12-value)*range/24;
+            fill(w,x-9,y-7,19,15,t.shadow);
+            fill(w,x-8,y-6,17,13,engine.eq_on.load()?t.accent:t.dim);
+            fill(w,x-5,y,11,1,t.bright);
+            char label[20]{};
+            if(j==0)std::snprintf(label,sizeof label,"PRE");
+            else if(FREQ[j-1]<1000)std::snprintf(label,sizeof label,"%d",int(FREQ[j-1]));
+            else std::snprintf(label,sizeof label,"%dk",int(FREQ[j-1]/1000));
+            text(w,x-12,eh-13,label,t.txt,38);
+        }
+        draw_gain_label(w,23,top,"+");
+        draw_gain_label(w,23,top+range/2,"0");
+        draw_gain_label(w,23,bottom,"-");
+    }
+    size_t visible() const{return size_t(std::max(1,(lh-134)/20));}
+    void draw_list(Window w) {
+        fill(w,0,0,lw,lh,t.bg);
+        header(w,lw,"chinAMP  /  Playlist");
+        size_t show=visible();
+        playlist.top=std::min(playlist.top,playlist.files.size()>show?playlist.files.size()-show:0);
+        inset(w,11,32,lw-22,lh-130);
+        size_t stop=std::min(playlist.files.size(),playlist.top+show);
+        for(size_t i=playlist.top;i<stop;i++){
+            int row=int(i-playlist.top),y=36+row*20;
+            if(i==playlist.selected)fill(w,15,y-2,lw-44,19,t.blue);
+            else if(row%2)fill(w,15,y-2,lw-44,19,t.low);
+            std::string marker=(engine.active()&&i==playing_index)?"> ":". ";
+            text(w,20,y+12,std::to_string(i+1)+marker+basename(playlist.files[i]),
+                 i==playing_index&&engine.active()?t.cyan:t.txt,lw-56);
+        }
+        if(playlist.files.empty()){
+            text(w,27,92,"Drop music or folders here",t.green,lw-56);
+            text(w,27,118,"Or select Add to browse files",t.dim,lw-56);
+        }
+        if(drop_hover){
+            fill(w,15,lh-127,lw-44,3,t.green);
+            text(w,27,lh-138,"RELEASE TO ADD TRACKS",t.yellow,lw-48);
+        }
+        int travel=int(show*20);
+        fill(w,lw-25,34,11,travel,t.slot);
+        if(!playlist.files.empty()){
+            double count=double(playlist.files.size());
+            int thumb=std::max(16,int(travel*std::min(1.,double(show)/count)));
+            thumb=std::min(thumb,travel);
+            int offset=count>show?int((travel-thumb)*double(playlist.top)/
+                double(playlist.files.size()-show)):0;
+            fill(w,lw-24,35+offset,9,thumb-2,t.accent);
+        }
+        const int gap=5,bw=(lw-24-4*gap)/5;
+        int x_loop=12;
+        const std::array<std::string,5> loop_buttons={
+            loop_a_set?"A:"+stamp(loop_a):"SET A",
+            loop_b_set?"B:"+stamp(loop_b):"SET B",
+            loop_enabled?"LOOP ON":"LOOP OFF","FIND B","WAV"};
+        for(size_t i=0;i<loop_buttons.size();i++){
+            button(w,x_loop,lh-89,bw,27,loop_buttons[i],i==2&&loop_enabled);
+            x_loop+=bw+gap;
+        }
+        int foot=lh-55;
+        int x=12;
+        for(const auto& title:{std::string("Add"),std::string("Remove"),std::string("Clear"),
+                              std::string("Shuffle"),std::string("Save")}){
+            button(w,x,foot,bw,27,title);x+=bw+gap;
+        }
+        text(w,15,lh-10,std::to_string(playlist.files.size())+" tracks  |  "+note,
+             t.dim,lw-30);
+    }
+    void draw_surface(int idx,Window window,int width,int height) {
+        if(width<1||height<1)return;
+        if(!buffers[idx]||bufw[idx]!=width||bufh[idx]!=height){
+            if(buffers[idx])XFreePixmap(d,buffers[idx]);
+            buffers[idx]=XCreatePixmap(d,window,unsigned(width),unsigned(height),
+                                      unsigned(DefaultDepth(d,screen)));
+            bufw[idx]=width;bufh[idx]=height;
+        }
+        if(idx==0)draw_main(buffers[idx]);
+        else if(idx==1)draw_eq(buffers[idx]);
+        else draw_list(buffers[idx]);
+        outline(buffers[idx],0,0,width,height,focused==window?t.accent:t.frame);
+        XCopyArea(d,buffers[idx],window,gc,0,0,unsigned(width),unsigned(height),0,0);
+    }
+    void redraw(){
+        draw_surface(0,main,mw,mh);
+        if(show_eq)draw_surface(1,eq_win,ew,eh);
+        if(show_list)draw_surface(2,list_win,lw,lh);
+    }
+    void start_selected(double seek=0) {
+        if(playlist.files.empty())return;
+        if(playing_index!=playlist.selected){
+            loop_enabled=loop_a_set=loop_b_set=false;
+        }
+        current_meta=read_metadata(playlist.files[playlist.selected]);
+        playlist.ensure_visible(visible());
+        note="Playing";
+        playing_index=playlist.selected;
+        engine.start(playlist.files[playlist.selected],seek);
+    }
+    void skip(int direction) {
+        if(playlist.files.empty())return;
+        size_t base=playing_index<playlist.files.size()?playing_index:playlist.selected;
+        if(shuffle&&direction>0&&playlist.files.size()>1){
+            std::uniform_int_distribution<size_t> dist(0,playlist.files.size()-2);
+            size_t x=dist(rng);if(x>=base)++x;playlist.selected=x;
+        } else if(direction>0)playlist.selected=(base+1)%playlist.files.size();
+        else playlist.selected=base?base-1:playlist.files.size()-1;
+        start_selected();
+    }
+    void open_files() {
+        std::string result;
+        if(exists_cmd("kdialog")) result=capture({"kdialog","--getopenfilename",".",
+            "Audio and playlists (*.mp3 *.flac *.ogg *.opus *.wav *.m4a *.aac *.wma *.mp4 *.ape *.wv *.m3u *.m3u8)","--multiple","--separate-output"});
+        else if(exists_cmd("zenity")) result=capture({"zenity","--file-selection","--multiple","--separator=\n"});
+        else {note="Use command line: chinamp ~/Music";return;}
+        std::stringstream ss(result);std::string name;
+        size_t previous=playlist.files.size();
+        while(std::getline(ss,name)) if(!trim(name).empty())playlist.add_file(trim(name));
+        if(playlist.files.size()>previous) {playlist.selected=previous;playlist.ensure_visible(visible());}
+    }
+    void apply_preset(int which) {
+        static constexpr std::array<int,11> flat={0,0,0,0,0,0,0,0,0,0,0};
+        static constexpr std::array<int,11> bass={-2,7,5,3,0,-1,-2,-1,0,0,0};
+        static constexpr std::array<int,11> vocal={0,-5,-3,-2,0,2,5,4,1,-1,-2};
+        const auto& preset=which==1?bass:which==2?vocal:flat;
+        for(size_t i=0;i<11;i++)engine.eq[i].store(preset[i]);
+    }
+    void update_pitch_preview(int x){
+        const int px=355,pw=std::max(80,ew-px-17);
+        pitch_preview=adjustment_value(x,px,pw);
+    }
+    void restart_at_current_position(){
+        if(playing_index>=playlist.files.size()||!engine.active())return;
+        bool paused=engine.is_paused();double seek=engine.position();
+        playlist.selected=playing_index;start_selected(seek);
+        if(paused)engine.pause_toggle();
+    }
+    void update_speed_preview(int x){
+        const int sx=287,sw=std::max(80,ew-sx-17);
+        speed_preview=adjustment_value(x,sx,sw);
+    }
+    void commit_speed(){
+        dragging_speed=false;
+        int old=engine.set_speed(speed_preview);
+        if(old!=speed_preview)restart_at_current_position();
+    }
+    void toggle_vinyl(){
+        if(!engine.has_vinyl_support()){note="FFmpeg lacks adeclick";return;}
+        engine.set_vinyl(!engine.vinyl());
+        restart_at_current_position();
+    }
+    void commit_pitch(){
+        dragging_pitch=false;
+        if(!engine.has_pitch_support()){
+            note="Your FFmpeg lacks the Rubber Band audio filter";
+            return;
+        }
+        int previous=engine.set_pitch(pitch_preview);
+        if(previous!=pitch_preview)restart_at_current_position();
+    }
+    void update_eq(int x,int y) {
+        const int top=118,range=eh-33-top;
+        if(range<30)return;
+        int band=std::clamp(int(std::lround(double(x-47)*10/(ew-91))),0,10);
+        int gain=std::clamp(12-int(std::lround(double(y-top)*24/range)),-12,12);
+        engine.eq[band].store(gain);drag_band=band;
+    }
+    void loop_command(int which){
+        if(playlist.files.empty())return;
+        double at=engine.position(),dur=engine.track_duration.load();
+        if(which==0){
+            loop_a=std::clamp(at,0.,std::max(0.,dur-0.25));loop_a_set=true;
+            loop_b_set=false;loop_enabled=false;note="Loop A marked";
+        } else if(which==1){
+            if(!loop_a_set){note="Mark A first";return;}
+            if(at<=loop_a+.1){note="B must be after A";return;}
+            loop_b=std::min(at,dur);loop_b_set=true;note="Loop B marked";
+        } else if(which==2){
+            if(!loop_a_set||!loop_b_set){note="Set A and B first";return;}
+            loop_enabled=!loop_enabled;note=loop_enabled?"Loop enabled":"Loop disabled";
+        } else if(which==3){
+            if(!loop_a_set){note="Set A before finding B";return;}
+            size_t index=playing_index<playlist.files.size()?playing_index:playlist.selected;
+            double suggested=find_matching_loop_end(playlist.files[index],loop_a,dur);
+            if(suggested<=loop_a+.1){note="No convincing loop boundary";return;}
+            loop_b=suggested;loop_b_set=true;note="Suggested loop B (waveform matching)";
+        } else if(which==4){
+            if(!loop_a_set||!loop_b_set||loop_b<=loop_a){note="Set A and B first";return;}
+            if(export_status.load()==1){note="An export is already running";return;}
+            if(export_worker.joinable())export_worker.join();
+            size_t index=playing_index<playlist.files.size()?playing_index:playlist.selected;
+            const auto source=playlist.files[index];
+            const char* home=std::getenv("HOME");
+            fs::path directory=fs::path(home&&*home?home:".")/"Music"/"chinAMP Loops";
+            std::error_code ec;fs::create_directories(directory,ec);
+            if(ec){note="Unable to create loop export folder";return;}
+            std::string name=fs::path(source).stem().string();
+            if(name.size()>90)name=name.substr(0,90);
+            for(char& ch:name)if(ch=='/' || ch==char(92) || ch==char(10) || ch==char(13))ch='_';
+            std::string base=name+" ["+stamp(loop_a)+"-"+stamp(loop_b)+"]";
+            for(char& ch:base)if(ch==':')ch='-';
+            fs::path path=directory/(base+".wav");
+            for(int n=2;fs::exists(path);n++)path=directory/(base+" ("+std::to_string(n)+").wav");
+            std::ostringstream start,duration;
+            start<<std::fixed<<std::setprecision(5)<<loop_a;
+            duration<<std::fixed<<std::setprecision(5)<<(loop_b-loop_a);
+            std::vector<std::string> args={"ffmpeg","-nostdin","-hide_banner","-loglevel","error","-n",
+                "-ss",start.str(),"-i",source,"-t",duration.str(),"-vn","-sn","-dn"};
+            if(engine.vinyl()&&engine.has_vinyl_support())
+                args.insert(args.end(),{"-af","adeclick=window=55:overlap=75:arorder=2:threshold=3:burst=2"});
+            args.insert(args.end(),{"-ac","2","-ar","44100","-c:a","pcm_s24le",path.string()});
+            export_name=path.string();export_status.store(1);note="Exporting 24-bit WAV...";
+            export_worker=std::thread([this,args,path]{
+                bool success=run_wait(args);
+                if(!success){std::error_code error;fs::remove(path,error);}
+                export_status.store(success?2:-1);
+            });
+        }
+    }
+    void click(Window w,int x,int y,int button_number) {
+        if(w==main) {
+            if(button_number!=1)return;
+            if(y<=26 && x>=mw-74){
+                manual_link=!manual_link;
+                dock_after={};
+                if(manual_link){
+                    // Explicit fallback for KWin fractional scaling: align
+                    // decorated frames once, then preserve their offsets.
+                    auto base=rect_of(0),eq=rect_of(1),list=rect_of(2);
+                    dock_parent={{-1,-1}};
+                    int tx=base.x+(ex-eq.x);
+                    int ty=base.y+base.h+(ey-eq.y);
+                    auto [eq_x,eq_y]=peer_destination(1);
+                    if(show_eq)move_peer(1,tx-eq_x,ty-eq_y);
+                    int lxnew=base.x+base.w+(lx-list.x);
+                    int lynew=base.y+(ly-list.y);
+                    auto [list_x,list_y]=peer_destination(2);
+                    if(show_list)move_peer(2,lxnew-list_x,lynew-list_y);
+                    dock_parent={{0,0}};
+                } else dock_parent={{-1,-1}};
+                note=manual_link?"Panels snapped and linked":"Panels free";
+                return;
+            }
+            int vizw=std::max(180,mw-300);
+            if(y>=67&&y<=131&&x>=13&&x<=13+vizw){visual_mode=VisualMode((int(visual_mode)+1)%5);return;}
+            if(y>=126&&y<=145&&x>=mw-127&&x<=mw-73) {
+                show_eq=!show_eq;
+                if(show_eq)XMapRaised(d,eq_win);else XUnmapWindow(d,eq_win);
+                return;
+            }
+            if(y>=126&&y<=145&&x>=mw-67&&x<=mw-13) {
+                show_list=!show_list;
+                if(show_list)XMapRaised(d,list_win);else XUnmapWindow(d,list_win);
+                return;
+            }
+            int vx=13+std::max(180,mw-300)+13+44;
+            int vw=(mw-41)-vx-5; // exactly matches the drawn volume bar
+            if(y>=106&&y<=125&&x>=vx&&x<=vx+vw) {
+                engine.volume.store(std::clamp((x-vx-3)*100/std::max(1,vw-6),0,100));return;
+            }
+            if(y>=142&&y<=155&&x>=13&&x<=mw-13) {
+                double dur=engine.track_duration.load();
+                if(dur>0&&!playlist.files.empty()&&playing_index<playlist.files.size()) {
+                    playlist.selected=playing_index;
+                    start_selected(std::max(0.,dur*double(x-13)/(mw-26)));
+                }
+                return;
+            }
+            if(y>=156&&y<=184) {
+                const int width=(mw-26-82-30)/5;
+                int index=(x-13)/(width+6);
+                if(x<13)return;
+                if(index<5&&x>=13+index*(width+6)&&
+                   x<13+index*(width+6)+width) {
+                    switch(index){
+                    case 0:skip(-1);break;
+                    case 1:
+                        if(!engine.active())start_selected();
+                        else if(engine.is_paused())engine.pause_toggle();
+                        break;
+                    case 2:if(engine.active()&&!engine.is_paused())engine.pause_toggle();break;
+                    case 3:engine.stop();playing_index=size_t(-1);note="Stopped";break;
+                    case 4:skip(1);break;
+                    }
+                } else if(x>=13+5*(width+6)&&x<=13+5*(width+6)+82)
+                    shuffle=!shuffle;
+            }
+        } else if(w==eq_win) {
+            if(y>=65&&y<=97&&x>=190&&button_number==3){
+                speed_preview=0;commit_speed();return;
+            }
+            if(y>=34&&y<=59&&x>=300&&button_number==3){
+                pitch_preview=0;commit_pitch();return;
+            }
+            if(button_number!=1)return;
+            if(y>=34&&y<=59) {
+                if(x>=11&&x<75)engine.eq_on.store(!engine.eq_on.load());
+                else if(x>=80&&x<145)apply_preset(0);
+                else if(x>=150&&x<215)apply_preset(1);
+                else if(x>=220&&x<285)apply_preset(2);
+                else if(x>=350 && engine.has_pitch_support()){
+                    dragging_pitch=true;update_pitch_preview(x);
+                }
+            } else if(y>=65&&y<=90){
+                if(x>=11&&x<=87)toggle_vinyl();
+                else if(x>=287){dragging_speed=true;update_speed_preview(x);}
+            } else if(y>=104&&y<=eh-26){dragging_eq=true;update_eq(x,y);}
+        } else if(w==list_win) {
+            size_t show=visible();
+            if(button_number==4){playlist.top=playlist.top>=3?playlist.top-3:0;return;}
+            if(button_number==5){
+                playlist.top=std::min(playlist.top+3,playlist.files.size()>show?
+                                  playlist.files.size()-show:size_t(0));return;
+            }
+            if(button_number!=1)return;
+            if(y>=34&&y<34+int(show*20)&&x<lw-32) {
+                size_t index=playlist.top+size_t((y-34)/20);
+                if(index<playlist.files.size()) {
+                    auto now=std::chrono::steady_clock::now();
+                    bool dbl=click_track==index&&(now-last_click)<400ms;
+                    playlist.selected=index;click_track=index;last_click=now;
+                    if(dbl)start_selected();
+                }
+            } else if(y>=lh-89&&y<=lh-62){
+                const int gap=5,bw=(lw-24-4*gap)/5;
+                if(x>=12){int which=(x-12)/(bw+gap);
+                    if(which>=0&&which<5&&x<12+which*(bw+gap)+bw)loop_command(which);}
+            } else if(y>=lh-55&&y<=lh-28) {
+                const int gap=5,bw=(lw-24-4*gap)/5;
+                int which=(x-12)/(bw+gap);
+                if(x<12||which>4||which<0||
+                   x>=12+which*(bw+gap)+bw)return;
+                switch(which){
+                case 0:open_files();break;
+                case 1:engine.stop();playing_index=size_t(-1);playlist.remove_selected();break;
+                case 2:engine.stop();playing_index=size_t(-1);
+                       playlist.files.clear();playlist.selected=playlist.top=0;break;
+                case 3:{
+                    std::string current=playing_index<playlist.files.size()?
+                                        playlist.files[playing_index]:"";
+                    std::shuffle(playlist.files.begin(),playlist.files.end(),rng);
+                    playing_index=size_t(-1);
+                    if(!current.empty()){
+                        auto it=std::find(playlist.files.begin(),playlist.files.end(),current);
+                        if(it!=playlist.files.end())playing_index=size_t(it-playlist.files.begin());
+                    }
+                    playlist.selected=0;playlist.top=0;
+                    break;
+                }
+                case 4:playlist.save();note="Playlist saved";break;
+                }
+            }
+        }
+    }
+    void key(Window w,XKeyEvent event) {
+        KeySym k=XLookupKeysym(&event,0);
+        if(k==XK_Escape){if(w==main)alive=false;return;}
+        if(w==list_win) {
+            size_t show=visible();
+            if(k==XK_Up&&playlist.selected>0)--playlist.selected;
+            else if(k==XK_Down&&playlist.selected+1<playlist.files.size())++playlist.selected;
+            else if(k==XK_Page_Up){playlist.selected=playlist.selected>show?playlist.selected-show:0;}
+            else if(k==XK_Page_Down){playlist.selected=std::min(playlist.selected+show,playlist.files.empty()?size_t(0):playlist.files.size()-1);}
+            else if(k==XK_Home)playlist.selected=0;
+            else if(k==XK_End&&!playlist.files.empty())playlist.selected=playlist.files.size()-1;
+            else if(k==XK_Return||k==XK_KP_Enter)start_selected();
+            else if(k==XK_Delete){engine.stop();playlist.remove_selected();}
+            else if(k==XK_a||k==XK_A)open_files();
+            playlist.ensure_visible(show);
+        } else {
+            if(k==XK_space) {if(engine.active())engine.pause_toggle();else start_selected();}
+            else if(k==XK_Right){if(engine.track_duration.load()>0)start_selected(std::min(engine.track_duration.load(),engine.position()+5));}
+            else if(k==XK_Left){if(engine.track_duration.load()>0)start_selected(std::max(0.,engine.position()-5));}
+        }
+    }
+    void loop() {
+        using Clock=std::chrono::steady_clock;
+        auto next_frame=Clock::now();
+        pollfd x_input{ConnectionNumber(d),POLLIN,0};
+        while(alive) {
+            while(XPending(d)) {
+                XEvent e;XNextEvent(d,&e);
+                if(e.type==ClientMessage){
+                    if(Atom(e.xclient.data.l[0])==wm_delete&&
+                       e.xclient.message_type==XInternAtom(d,"WM_PROTOCOLS",False)) {
+                        if(e.xclient.window==main)alive=false;
+                        else if(e.xclient.window==eq_win){show_eq=false;XUnmapWindow(d,eq_win);}
+                        else if(e.xclient.window==list_win){show_list=false;XUnmapWindow(d,list_win);}
+                    } else if(e.xclient.message_type==xdnd_enter ||
+                              e.xclient.message_type==xdnd_position||
+                              e.xclient.message_type==xdnd_drop||
+                              e.xclient.message_type==xdnd_leave)
+                        on_dnd(e.xclient);
+                } else if(e.type==SelectionNotify)on_selection(e.xselection);
+                else if(e.type==PropertyNotify)on_property(e.xproperty);
+                // Let the window manager own focus. Raising the other panels
+                // here can make a focus-follows-mouse manager refocus them.
+                else if(e.type==FocusIn&&e.xfocus.mode==NotifyNormal)
+                    focused=e.xfocus.window;
+                else if(e.type==FocusOut&&e.xfocus.mode==NotifyNormal&&focused==e.xfocus.window)
+                    focused=0;
+                else if(e.type==ConfigureNotify)configure_window(e.xconfigure); else if(e.type==ButtonPress){
+                    raise_group(e.xbutton.window);
+                    click(e.xbutton.window,e.xbutton.x,e.xbutton.y,e.xbutton.button);
+                }
+                else if(e.type==ButtonRelease){
+                    dragging_eq=false;
+                    if(dragging_pitch)commit_pitch();
+                    if(dragging_speed)commit_speed();
+                }
+                else if(e.type==MotionNotify&&e.xmotion.window==eq_win){
+                    if(dragging_eq)update_eq(e.xmotion.x,e.xmotion.y);
+                    if(dragging_pitch)update_pitch_preview(e.xmotion.x);
+                    if(dragging_speed)update_speed_preview(e.xmotion.x);
+                }
+                else if(e.type==KeyPress)key(e.xkey.window,e.xkey);
+            }
+            const auto now=Clock::now();
+            for(size_t i=0;i<dock_after.size();++i){
+                if(dock_after[i]==Clock::time_point{} || now<dock_after[i])continue;
+                dock_after[i]={};
+                if(!manual_link&&dock_parent[i]<0)detect_dock(int(i)+1);
+            }
+            if(export_status.load()==2){
+                export_status.store(0);note="WAV saved in ~/Music/chinAMP Loops";
+            }else if(export_status.load()==-1){
+                export_status.store(0);note="WAV export failed; see terminal";
+            }
+            if(loop_enabled&&loop_a_set&&loop_b_set&&engine.active()&&
+                engine.position()>=loop_b && playing_index<playlist.files.size()){
+                playlist.selected=playing_index;start_selected(loop_a);
+            } else if(engine.ended()){
+                if(loop_enabled&&loop_a_set&&loop_b_set&&playing_index<playlist.files.size()){
+                    playlist.selected=playing_index;start_selected(loop_a);
+                } else skip(1);
+            }
+            if(now>=next_frame){
+                next_frame=now+16ms;
+                redraw();
+            }
+            XFlush(d);
+            if(!XPending(d)){
+                // Wake on a movement event even when the next redraw is still pending.
+                const auto wait=std::chrono::ceil<std::chrono::milliseconds>(next_frame-Clock::now());
+                poll(&x_input,1,int(std::max(wait,0ms).count()));
+            }
+        }
+        playlist.save();engine.stop();
+        if(export_worker.joinable())export_worker.join();
+        if(font_set)XFreeFontSet(d,font_set);
+        if(font)XFreeFont(d,font);
+        for(Pixmap pm:buffers)if(pm)XFreePixmap(d,pm);
+        XFreeGC(d,gc);
+        XDestroyWindow(d,list_win);XDestroyWindow(d,eq_win);XDestroyWindow(d,main);XCloseDisplay(d);
+    }
+};
+static int self_test() {
+    Playlist pl;
+    pl.files.resize(120000,"/fake/song.flac");
+    pl.selected=119999;pl.ensure_visible(17);
+    if(pl.files.size()!=120000||pl.selected!=119999||pl.top!=119983)return 10;
+    pl.remove_selected();
+    if(pl.files.size()!=119999||pl.selected!=119998)return 11;
+    Biquad eq;eq.set(1000,0);
+    for(int i=0;i<5000;i++) {
+        float x=float(std::sin(2*PI*997*i/RATE)*0.3);
+        if(std::abs(eq.process(x)-x)>0.0001)return 12;
+    }
+    if(drop_path("file:///tmp/hello%20world.flac")!=
+       std::optional<std::string>("/tmp/hello world.flac"))return 15;
+    if(drop_path("file://evil.example/secret.flac")||drop_path("https://example.com/a"))return 16;
+    std::array<float,FFT_N> samples{};
+    auto silent=spectrum(samples);
+    if(std::any_of(silent.begin(),silent.end(),[](float v){return v!=0;}))return 13;
+    for(int i=0;i<FFT_N;i++)samples[i]=float(std::sin(2*PI*13*i/FFT_N));
+    auto spec=spectrum(samples);
+    if(*std::max_element(spec.begin(),spec.end())<0.1f)return 14;
+    const char* fixture=std::getenv("LLAMA_LOOP_TEST_FILE");
+    if(fixture){
+        double boundary=find_matching_loop_end(fixture,0.,15.);
+        double nearest=std::round(boundary/4.)*4.;
+        if(boundary<2. || std::abs(boundary-nearest)>.19){
+            std::cerr<<"Auto-loop candidate incorrect: "<<boundary<<"\n";
+            return 17;
+        }
+        std::cout<<"Auto-loop suggested B="<<boundary<<" seconds\n";
+    }
+    std::cout<<"PASS: 120,000 tracks, 64-bit indices, EQ unity gain, "
+             "1024-point FFT, URI decoding\n";
+    return 0;
+}
+int main(int argc,char** argv) {
+    std::signal(SIGPIPE,SIG_IGN);
+    if(argc==2&&std::string(argv[1])=="--self-test")return self_test();
+    if(argc==2&&std::string(argv[1])=="--help") {
+        std::cout<<"chinAMP native Linux audio player\nUsage: chinamp [music files, folders or M3U playlists]\n"
+                   "       chinamp --self-test\n";
+        return 0;
+    }
+    if(!exists_cmd("ffmpeg")||!exists_cmd("ffprobe")){
+        std::cerr<<"Install FFmpeg: sudo apt install ffmpeg\n";return 2;
+    }
+    App app;
+    if(!app.init())return 1;
+    if(!app.engine.backend_ready()){
+        std::cerr<<"SDL2 audio unavailable; install libsdl2-2.0-0.\n";return 3;
+    }
+    if(argc>1) {
+        app.playlist.files.clear();
+        for(int i=1;i<argc;i++)app.playlist.add_file(argv[i]);
+        if(!app.playlist.files.empty())app.start_selected();
+    }
+    app.show_windows();
+    app.loop();return 0;
+}
