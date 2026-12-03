@@ -1,108 +1,147 @@
-// Linux/X11 integration smoke test: user drag, glued movement and undocking.
-// Run inside the same X server as the chinAMP process.
+// Run inside the same disposable X11 display as the player.
 #include <X11/Xlib.h>
 #include <chrono>
-#include <thread>
 #include <iostream>
 #include <string>
-#include <cstdlib>
+#include <thread>
+#include <utility>
+
 using namespace std::chrono_literals;
+
+static bool viewable(Display* d,Window window){
+    XWindowAttributes attrs{};
+    return XGetWindowAttributes(d,window,&attrs)&&attrs.map_state==IsViewable;
+}
+
 static Window named(Display* d,Window root,const char* name){
-    Window rr=0,parent=0,*children=nullptr;unsigned count=0;
+    Window rr=0,parent=0,*children=nullptr;
+    unsigned count=0;
     if(!XQueryTree(d,root,&rr,&parent,&children,&count))return 0;
     Window result=0;
-    for(unsigned i=0;i<count;i++){
+    for(unsigned i=0;i<count&&!result;++i){
         char* title=nullptr;
         if(XFetchName(d,children[i],&title)&&title){
-            XWindowAttributes attrs{};
-            if(std::string(title)==name&&XGetWindowAttributes(d,children[i],&attrs)&&
-               attrs.map_state==IsViewable)result=children[i];
+            if(std::string(title)==name&&viewable(d,children[i]))result=children[i];
             XFree(title);
         }
-        if(result)break;
     }
     if(children)XFree(children);
     return result;
 }
+
+template<class Predicate>
+static bool wait_for(Predicate done){
+    const auto deadline=std::chrono::steady_clock::now()+6s;
+    do {
+        if(done())return true;
+        std::this_thread::sleep_for(10ms);
+    } while(std::chrono::steady_clock::now()<deadline);
+    return false;
+}
+
 static std::pair<int,int> position(Display* d,Window w){
-    int x=0,y=0;Window child=0;
+    int x=0,y=0;
+    Window child=0;
     XTranslateCoordinates(d,w,DefaultRootWindow(d),0,0,&x,&y,&child);
     return {x,y};
 }
-static void moveto(Display* d,Window w,int x,int y){
-    XMoveWindow(d,w,x,y);XSync(d,False);std::this_thread::sleep_for(320ms);
+
+static void move(Display* d,Window w,int x,int y){
+    XMoveWindow(d,w,x,y);
+    XSync(d,False);
 }
-static bool expect(Display* d,Window w,int x,int y,const char* what){
-    auto [actualx,actualy]=position(d,w);
-    bool ok=std::abs(actualx-x)<=2&&std::abs(actualy-y)<=2;
-    std::cout<<what<<" "<<actualx<<","<<actualy<<" expected "<<x<<","<<y
-             <<(ok?" PASS\n":" FAIL\n");
+
+static void click(Display* d,Window w,int x,int y){
+    XEvent event{};
+    event.xbutton.type=ButtonPress;
+    event.xbutton.display=d;
+    event.xbutton.window=w;
+    event.xbutton.button=1;
+    event.xbutton.x=x;
+    event.xbutton.y=y;
+    XSendEvent(d,w,False,ButtonPressMask,&event);
+    XFlush(d);
+}
+
+static bool check(bool ok,const char* description){
+    std::cout<<description<<(ok?" PASS\n":" FAIL\n");
     return ok;
 }
+
 int main(){
     Display* d=XOpenDisplay(nullptr);
-    if(!d){std::cerr<<"No DISPLAY\n";return 1;}
-    Window root=DefaultRootWindow(d),main=0,eq=0,playlist=0;
-    for(int tries=0;tries<60;tries++){
+    if(!d)return 1;
+    const Window root=DefaultRootWindow(d);
+    Window main=0,eq=0,playlist=0;
+    if(!wait_for([&]{
         main=named(d,root,"chinAMP - Player");
         eq=named(d,root,"chinAMP - Equalizer");
         playlist=named(d,root,"chinAMP - Playlist");
-        if(main&&eq&&playlist)break;
-        std::this_thread::sleep_for(100ms);
+        return main&&eq&&playlist;
+    }))return 2;
+
+    move(d,eq,118,279);
+    Window dock_eq=0;
+    if(!check(wait_for([&]{return (dock_eq=named(d,main,"chinAMP - Equalizer"));}),
+              "EQ attaches as a child of the player"))return 3;
+
+    // Give the playlist time to settle in the EQ slot. It must stay floating.
+    move(d,playlist,120,276);
+    std::this_thread::sleep_for(320ms);
+    bool ok=check(viewable(d,playlist)&&!named(d,main,"chinAMP - Playlist"),
+                  "Playlist cannot attach below the player");
+    move(d,playlist,648,85);
+    Window dock_list=0;
+    if(!check(wait_for([&]{return (dock_list=named(d,main,"chinAMP - Playlist"));}),
+              "Playlist attaches on the right"))return 4;
+
+    auto follows_exactly=[&]{
+        auto [x,y]=position(d,main);
+        return position(d,dock_eq)==std::make_pair(x,y+190) &&
+               position(d,dock_list)==std::make_pair(x+520,y);
+    };
+    // XSync confirms each parent move before the next step. No time is
+    // allowed for the app to catch up by issuing separate panel moves.
+    bool locked=follows_exactly();
+    for(int i=0;i<40&&locked;++i){
+        move(d,main,135+i*3,91+i);
+        locked=follows_exactly();
     }
-    if(!main||!eq||!playlist){std::cerr<<"Missing windows\n";return 2;}
-    // Approach the seam with both a gap and a small horizontal offset.
-    moveto(d,eq,110,284);
-    moveto(d,playlist,102,543);
-    auto main_before=position(d,main);
-    auto eq_before=position(d,eq);
-    auto list_before=position(d,playlist);
-    bool aligned=eq_before==std::make_pair(main_before.first,main_before.second+192);
-    aligned=aligned&&list_before==std::make_pair(eq_before.first,eq_before.second+259);
-    if(!aligned)std::cerr<<"Panels did not align to the adjacent frame edges\n";
-    moveto(d,main,170,115);
-    auto main_after=position(d,main);
-    int dx=main_after.first-main_before.first,dy=main_after.second-main_before.second;
-    bool ok=expect(d,eq,eq_before.first+dx,eq_before.second+dy,"EQ follows main")&&aligned;
-    ok=expect(d,playlist,list_before.first+dx,list_before.second+dy,"Playlist follows via EQ")&&ok;
-    for(int i=0;i<8;i++){
-        moveto(d,main,180+i*13,122+i*7);
-        auto mm=position(d,main);
-        dx=mm.first-main_before.first;dy=mm.second-main_before.second;
-        ok=expect(d,eq,eq_before.first+dx,eq_before.second+dy,"No EQ drift")&&ok;
-        ok=expect(d,playlist,list_before.first+dx,list_before.second+dy,"No playlist drift")&&ok;
-    }
-    auto eq_before_detach=position(d,eq),list_before_detach=position(d,playlist);
-    moveto(d,eq,eq_before_detach.first+100,eq_before_detach.second+50);
-    auto eq_after_detach=position(d,eq);
-    int diffx=eq_after_detach.first-eq_before_detach.first;
-    int diffy=eq_after_detach.second-eq_before_detach.second;
-    ok=expect(d,playlist,list_before_detach.first+diffx,list_before_detach.second+diffy,
-              "Playlist follows EQ")&&ok;
-    auto list_after_detach=position(d,playlist);
-    moveto(d,main,310,200);
-    ok=expect(d,eq,eq_after_detach.first,eq_after_detach.second,"EQ stays detached")&&ok;
-    ok=expect(d,playlist,list_after_detach.first,list_after_detach.second,"Playlist stays with EQ")&&ok;
-    // One-click LINK both snaps panels and attaches them, even if auto
-    // edge detection was obstructed by fractional compositor scaling.
-    XEvent button{};button.xbutton.type=ButtonPress;button.xbutton.display=d;
-    button.xbutton.window=main;button.xbutton.button=1;
-    button.xbutton.x=490;button.xbutton.y=13;
-    XSendEvent(d,main,False,ButtonPressMask,&button);XFlush(d);
-    std::this_thread::sleep_for(420ms);
-    Window rootwin;int xx=0,yy=0;unsigned ww=0,hh=0,bb=0,depth=0;
-    XGetGeometry(d,main,&rootwin,&xx,&yy,&ww,&hh,&bb,&depth);
-    auto main_link=position(d,main);
-    auto eq_link=position(d,eq);
-    auto pl_link=position(d,playlist);
-    ok=expect(d,eq,main_link.first,main_link.second+int(hh+2*bb),"LINK snaps EQ below")&&ok;
-    ok=expect(d,playlist,main_link.first+int(ww+2*bb),main_link.second,"LINK snaps PL right")&&ok;
-    moveto(d,main,360,210);
-    auto moved=position(d,main);
-    ok=expect(d,eq,eq_link.first+moved.first-main_link.first,
-        eq_link.second+moved.second-main_link.second,"LINK EQ follows")&&ok;
-    ok=expect(d,playlist,pl_link.first+moved.first-main_link.first,
-        pl_link.second+moved.second-main_link.second,"LINK PL follows")&&ok;
+    ok=check(locked,"Both docked panels move with their parent at every step")&&ok;
+
+    click(d,dock_eq,488,12);
+    ok=check(wait_for([&]{return viewable(d,eq)&&!viewable(d,dock_eq)&&viewable(d,dock_list);}),
+             "Float detaches just the EQ")&&ok;
+    click(d,main,488,12);
+    ok=check(wait_for([&]{return viewable(d,dock_eq)&&viewable(d,dock_list);}),
+             "LINK attaches both panels")&&ok;
+
+    click(d,main,420,135);
+    ok=check(wait_for([&]{return !viewable(d,dock_eq)&&viewable(d,dock_list);}),
+             "EQ toggle hides the embedded panel")&&ok;
+    click(d,main,420,135);
+    ok=check(wait_for([&]{return viewable(d,dock_eq)&&follows_exactly();}),
+             "EQ toggle restores the same dock position")&&ok;
+
+    XResizeWindow(d,main,1100,470);
+    XSync(d,False);
+    ok=check(wait_for([&]{
+        auto [x,y]=position(d,main);
+        return position(d,dock_eq)==std::make_pair(x,y+213) &&
+               position(d,dock_list)==std::make_pair(x+580,y);
+    }),"Resizing the parent keeps the dock seams aligned")&&ok;
+
+    click(d,main,548,12);
+    ok=check(wait_for([&]{return viewable(d,eq)&&viewable(d,playlist)&&
+                                !viewable(d,dock_eq)&&!viewable(d,dock_list);}),
+             "FREE restores both floating windows")&&ok;
+    auto [x,y]=position(d,main);
+    move(d,eq,x,y+214);
+    ok=check(wait_for([&]{return viewable(d,dock_eq);}),"EQ reattaches below the player")&&ok;
+    move(d,playlist,x,y+472);
+    ok=check(wait_for([&]{
+        return viewable(d,dock_list)&&position(d,dock_list)==std::make_pair(x,y+470);
+    }),"Playlist stacks below the EQ in its own slot")&&ok;
     XCloseDisplay(d);
-    return ok?0:3;
+    return ok?0:5;
 }

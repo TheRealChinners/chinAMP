@@ -1,14 +1,16 @@
-# chinAMP 0.5.2 for Linux
+# chinAMP 0.5.3 for Linux
 
 Small, independently written, three-panel audio player inspired by the *layout* of classic Winamp. This is **not** a port or distribution of Winamp source, executable code or skins. Original code is provided under this project's MIT licence; third-party tools and their owners are credited in `THIRD_PARTY.md`.
 
-## Docking and equalizer in 0.5.2
+**AI-generated software.** OpenAI Codex generated and modified chinAMP's source code.
 
-As a drag settles, nearby panels snap to the adjacent frame edge and align nearly matching leading edges. Docked panels follow move events independently of the visualizer redraws. The equalizer's gain labels mark the actual slider positions, and pitch and deck speed labels sit at the ends of their tracks.
+## Docking
+
+Click **LINK** to put the equalizer below the player and the playlist on the right. Dragging a floating panel near its designated edge also attaches it. For a vertical layout, dock the EQ first, then drag the playlist below the EQ. Docked panels share the player's native window and move with its title bar. Click **Float** on a docked panel to detach it, or **FREE** on the player to detach both.
 
 ## chinAMP skin
 
-The player, equalizer and playlist use ChinTracker's dark purple palette. The player highlights the current transport state, and the playlist uses a cyan label for the playing track. Existing playlists continue to load from `$XDG_CONFIG_HOME/llamadeck` (usually `~/.config/llamadeck`).
+The player, equalizer and playlist use a dark purple palette. The player highlights the current transport state, and the playlist uses a cyan label for the playing track. Playlists are stored in `$XDG_CONFIG_HOME/chinamp/playlist.m3u8`, or `~/.config/chinamp/playlist.m3u8` when `XDG_CONFIG_HOME` is unset. Use **Add** to import an existing M3U playlist.
 
 ## Playback features from v0.5
 
@@ -18,7 +20,6 @@ The player, equalizer and playlist use ChinTracker's dark purple palette. The pl
 - **VINYL ON/OFF:** optional conservative, hard-coded de-click filter (`adeclick=window=55:overlap=75:arorder=2:threshold=3:burst=2`) for short impulse clicks in recordings. This is *repair*, not an artificial vinyl crackle effect. It is not guaranteed to remove all surface noise and can soften some transients. Requires a system FFmpeg build with `adeclick` enabled.
 - **A/B loops:** Playlist window has SET A, SET B, LOOP, FIND B and WAV buttons. Mark two points from the playing track; turn on LOOP to repeat. Playback looping currently **restarts the FFmpeg decoder**, with an audible gap possible; it is *not gapless* or sample-accurate. `FIND B` uses a bounded 8 kHz mono waveform-comparison search to suggest a similar-sounding boundary 2–16 seconds after A; it is a heuristic, **not** automatic BPM, beat-grid or downbeat detection. Manually check the result.
 - **WAV export:** the marked A–B segment exports asynchronously to `~/Music/chinAMP Loops/` as a **stereo 44.1 kHz 24-bit PCM WAV**. The exported source is at **original speed/pitch**, not the current playback adjustments. If VINYL is enabled, its de-click filter also processes the export. Existing filenames receive numbered suffixes and are not overwritten. An actual X11 GUI A/B→WAV export test is included.
-- **Docking:** auto-attachment is delayed until dragging settles, and edge tolerance takes an Xft DPI value into account where available. The small **LINK** button in the main player header explicitly snaps the EQ below the player and the playlist to its right, then moves them as a group. Click FREE to decouple, or drag an attached peer away. On KDE/Wayland, window movement requests use EWMH when KWin exposes a supporting window manager. Behaviour with real KWin at 150% scale still needs testing.
 - **Less bass-dominated spectrogram:** still logarithmic in frequency, with a gentle high-frequency tilt, darker floor and slower time history (~65 ms per column) so the tiny display retains more of the vocals/treble. Click the visualizer to cycle SCOPE → SPECTRUM → SPECTROGRAM → ANALOGUE VU → STEREO PHASE.
 - **Source format:** source bit-depth (when meaningful and available) and source sampling rate (e.g. `24-bit / 44.1 kHz`) shown under the time counter. For lossy formats, a codec name appears instead of inventing a PCM bit depth.
 - Corrected the volume hitbox to match the drawn slider. Preserved post-EQ stereo VU bars and peak hold.
@@ -37,7 +38,7 @@ Download the [official appimagetool AppImage](https://github.com/AppImage/appima
 ```bash
 chmod +x "$HOME/Downloads/appimagetool-x86_64.AppImage"
 APPIMAGETOOL="$HOME/Downloads/appimagetool-x86_64.AppImage" ./scripts/build-appimage.sh
-./dist/chinAMP-0.5.2-x86_64.AppImage "$HOME/Music"
+./dist/chinAMP-0.5.3-x86_64.AppImage "$HOME/Music"
 ```
 
 The pipeline builds, runs the configured tests, stages the desktop entry and icon, and smoke-tests the AppImage. You can pass an output directory as its first argument. Run the full suite with `ctest --test-dir build-appimage --output-on-failure`. Install `xvfb` and `xauth` before configuring to include the X11 integration tests.
@@ -66,7 +67,7 @@ The suite includes:
 
 1. 120,000-track playlist indexing, EQ unity response, FFT silence/tone, URI parsing.
 2. Tempo-preserving pitch shift using Rubber Band (when available).
-3. X11 window docking, repeated drift-free linked moves, peer detaching, and explicit LINK snapping/movement.
+3. X11 docking slots, shared-window movement, panel visibility, and detaching.
 4. GUI file drop through XDND and playlist save.
 5. GUI-set A/B loop export, inspected with FFprobe.
 6. Deck-speed frequency+duration change and a smoke test of the hard-coded `adeclick` filter.

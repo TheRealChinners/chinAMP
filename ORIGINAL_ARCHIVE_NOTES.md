@@ -33,7 +33,7 @@ licences. Older distributed binary archives also warrant review. In
 particular, do not assume that the WCL alone grants rights to distribute
 every bundled dependency.
 
-No copies or modified excerpts of this archive are present in LlamaDeck.
+No copies or modified excerpts of this archive are present in chinAMP.
 This independent program was implemented from scratch with its own MIT
 licence and separate, acknowledged system dependencies.
 

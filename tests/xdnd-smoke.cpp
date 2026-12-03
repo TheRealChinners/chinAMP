@@ -15,7 +15,10 @@ static Window locate(Display* d,Window root,const char* text) {
     char* name=nullptr;
     if(XFetchName(d,root,&name)&&name) {
         bool found=std::strstr(name,text)!=nullptr;XFree(name);
-        if(found)return root;
+        if(found){
+            XWindowAttributes attrs{};
+            if(XGetWindowAttributes(d,root,&attrs)&&attrs.map_state==IsViewable)return root;
+        }
     }
     Window r,p,*kids=nullptr;unsigned int n=0;
     if(XQueryTree(d,root,&r,&p,&kids,&n)) {
@@ -35,7 +38,8 @@ static void send(Display* d,Window target,Atom type,long src,long a=0,long b=0,l
     XSendEvent(d,target,False,NoEventMask,&m);XFlush(d);
 }
 int main(int argc,char** argv) {
-    if(argc!=2){std::cerr<<"Usage: xdnd-smoke /absolute/music-file.wav\n";return 2;}
+    if(argc<2||argc>3){std::cerr<<"Usage: xdnd-smoke /absolute/music-file.wav [--docked]\n";return 2;}
+    const bool docked=argc==3&&std::string(argv[2])=="--docked";
     Display* d=XOpenDisplay(nullptr);
     if(!d)return 3;
     Window root=DefaultRootWindow(d),target=None,main=None;
@@ -46,6 +50,23 @@ int main(int argc,char** argv) {
         std::this_thread::sleep_for(100ms);
     }
     if(!target||!main){std::cerr<<"No player windows\n";return 4;}
+    if(docked){
+        XEvent link{};
+        link.xbutton.type=ButtonPress;
+        link.xbutton.display=d;
+        link.xbutton.window=main;
+        link.xbutton.button=1;
+        link.xbutton.x=490;
+        link.xbutton.y=13;
+        XSendEvent(d,main,False,ButtonPressMask,&link);
+        XFlush(d);
+        target=None;
+        for(int i=0;i<40&&!target;++i){
+            target=locate(d,main,"chinAMP - Playlist");
+            if(!target)std::this_thread::sleep_for(100ms);
+        }
+        if(!target){std::cerr<<"No embedded playlist\n";return 4;}
+    }
     Atom aware=XInternAtom(d,"XdndAware",False);
     Atom typ;int fmt;unsigned long count,left;unsigned char* ptr=nullptr;
     if(XGetWindowProperty(d,target,aware,0,1,False,XA_ATOM,
@@ -98,10 +119,16 @@ int main(int argc,char** argv) {
     // Synthetic mouse click on visible SAVE button at the default window size.
     XEvent click{};click.xbutton.type=ButtonPress;click.xbutton.display=d;
     click.xbutton.window=target;click.xbutton.button=1;
-    click.xbutton.x=440;click.xbutton.y=317;click.xbutton.state=0;
+    XWindowAttributes playlist_geometry{};
+    XGetWindowAttributes(d,target,&playlist_geometry);
+    click.xbutton.x=440;click.xbutton.y=playlist_geometry.height-43;click.xbutton.state=0;
     XSendEvent(d,target,False,ButtonPressMask,&click);XFlush(d);
     std::this_thread::sleep_for(100ms);
-    // All three windows should be in one ICCCM window group.
+    if(docked){
+        std::cout<<"PASS: XDND accepted by embedded playlist\n";
+        XDestroyWindow(d,source);XCloseDisplay(d);return 0;
+    }
+    // All three floating windows should be in one ICCCM window group.
     Atom leader=XInternAtom(d,"WM_CLIENT_LEADER",False);
     unsigned char* leader_data=nullptr;
     Atom actual=0;int format=0;unsigned long leader_count=0,remaining=0;

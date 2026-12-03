@@ -13,4 +13,4 @@ with wave.open(sys.argv[1],'wb') as w:
         frames.append(int(10000*math.sin(2*math.pi*hz*(i%8000)/8000)))
     w.writeframes(frames.tobytes())
 PY
-LLAMA_LOOP_TEST_FILE="$tmp/motif.wav" "${LLAMA_PLAYER_BIN:-./build/chinamp}" --self-test
+CHINAMP_LOOP_TEST_FILE="$tmp/motif.wav" "${CHINAMP_PLAYER_BIN:-./build/chinamp}" --self-test

@@ -38,7 +38,6 @@
 #include <cstdint>
 #include <limits>
 #include <tuple>
-#include <deque>
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
@@ -62,9 +61,9 @@ static bool audio_file(const fs::path& p) {
 }
 static std::string home_cfg() {
     const char* xdg=std::getenv("XDG_CONFIG_HOME");
-    if(xdg&&*xdg) return std::string(xdg)+"/llamadeck";
+    if(xdg&&*xdg) return std::string(xdg)+"/chinamp";
     const char* h=std::getenv("HOME");
-    return std::string(h&&*h?h:".")+"/.config/llamadeck";
+    return std::string(h&&*h?h:".")+"/.config/chinamp";
 }
 static std::string basename(const std::string& f) {
     return fs::path(f).filename().string();
@@ -610,6 +609,15 @@ struct App {
     Display* d=nullptr;
     int screen=0;
     Window main=0,eq_win=0,list_win=0,focused=0;
+    std::array<Window,2> floating_panels{},embedded_panels{};
+    Window keyboard_panel=0;
+    std::array<bool,2> docked{},floating_ready{};
+    int player_window_width=520,player_window_height=190;
+    std::pair<int,int> observed_player_size{520,190};
+    std::optional<std::pair<int,int>> player_resize;
+    std::chrono::steady_clock::time_point player_resize_deadline{};
+    int floating_eq_width=520,floating_playlist_width=520,floating_playlist_height=360;
+    bool playlist_below_eq=false;
     GC gc=0; XFontStruct* font=nullptr;XFontSet font_set=nullptr;
     Atom wm_delete=0;
     Theme t{};
@@ -621,7 +629,6 @@ struct App {
     AudioMetadata current_meta{};
     bool loop_enabled=false,loop_a_set=false,loop_b_set=false;
     double loop_a=0.,loop_b=0.;
-    bool manual_link=false;
     std::thread export_worker;
     std::atomic<int> export_status{0}; // 0 idle, 1 running, 2 saved, -1 failed
     std::string export_name;
@@ -671,6 +678,15 @@ struct App {
         main=XCreateSimpleWindow(d,root,mx,my,mw,mh,1,t.frame,t.bg);
         eq_win=XCreateSimpleWindow(d,root,ex,ey,ew,eh,1,t.frame,t.bg);
         list_win=XCreateSimpleWindow(d,root,lx,ly,lw,lh,1,t.frame,t.bg);
+        floating_panels={eq_win,list_win};
+        embedded_panels={
+            XCreateSimpleWindow(d,main,0,mh,ew,eh,0,t.frame,t.bg),
+            XCreateSimpleWindow(d,main,mw,0,lw,lh,0,t.frame,t.bg)};
+        XStoreName(d,embedded_panels[0],"chinAMP - Equalizer");
+        XStoreName(d,embedded_panels[1],"chinAMP - Playlist");
+        for(Window w:embedded_panels)
+            XSelectInput(d,w,ExposureMask|ButtonPressMask|ButtonReleaseMask|
+                         PointerMotionMask|KeyPressMask|FocusChangeMask|PropertyChangeMask);
         XStoreName(d,main,"chinAMP - Player");
         XStoreName(d,eq_win,"chinAMP - Equalizer");
         XStoreName(d,list_win,"chinAMP - Playlist");
@@ -733,10 +749,6 @@ struct App {
         std::tie(lx,ly)=root_position(list_win,lx,ly);
 
         frame_extents_atom=XInternAtom(d,"_NET_FRAME_EXTENTS",False);
-        wm_check_atom=XInternAtom(d,"_NET_SUPPORTING_WM_CHECK",False);
-        moveresize_atom=XInternAtom(d,"_NET_MOVERESIZE_WINDOW",False);
-        XSelectInput(d,RootWindow(d,screen),PropertyChangeMask);
-        refresh_window_manager();
 
         // Accept window moves only once decoder and audio setup has finished.
         XMapWindow(d,main);
@@ -801,24 +813,18 @@ struct App {
         auto now=std::chrono::steady_clock::now();
         if(top==last_raised && now-last_raise<110ms)return;
         last_raise=now;last_raised=top;
-        // Raise every visible peer, then put the clicked/focused window last.
-        for(Window w:{main,eq_win,list_win})
-            if(w!=top&&(w==main||(w==eq_win&&show_eq)||(w==list_win&&show_list)))XRaiseWindow(d,w);
+        if(top!=main)XRaiseWindow(d,main);
+        for(size_t i=0;i<floating_panels.size();++i){
+            Window w=floating_panels[i];
+            if(w!=top&&!docked[i]&&panel_visible(i))XRaiseWindow(d,w);
+        }
         XRaiseWindow(d,top);
     }
     struct Rect {int x,y,w,h;};
     struct FrameExtents {int left=1,right=1,top=1,bottom=1;};
     std::array<FrameExtents,3> frame_extents;
-    Atom frame_extents_atom=0,wm_check_atom=0,moveresize_atom=0;
-    bool managed_windows=false;
+    Atom frame_extents_atom=0;
 
-    void refresh_window_manager() {
-        Atom type=0;int format=0;unsigned long count=0,remaining=0;unsigned char* data=nullptr;
-        managed_windows=XGetWindowProperty(d,RootWindow(d,screen),wm_check_atom,0,1,False,
-            XA_WINDOW,&type,&format,&count,&remaining,&data)==Success &&
-            type==XA_WINDOW && format==32 && count==1;
-        if(data)XFree(data);
-    }
     void refresh_frame_extents(int id,Window w) {
         Atom type=0;int format=0;unsigned long count=0,remaining=0;unsigned char* data=nullptr;
         FrameExtents extents;
@@ -838,9 +844,6 @@ struct App {
         return {lx-left,ly-top,lw+left+right,lh+top+bottom};
     }
 
-    // -1 = floating; 0 = attached to main; 1 = attached to EQ.
-    std::array<int,2> dock_parent{{-1,-1}};
-    std::array<std::deque<std::pair<int,int>>,2> requested_positions;
     std::array<std::chrono::steady_clock::time_point,2> dock_after{};
     std::pair<int,int> root_position(Window w,int fallback_x,int fallback_y) const {
         Window child=0;int x=0,y=0;
@@ -848,119 +851,163 @@ struct App {
             return {x,y};
         return {fallback_x,fallback_y};
     }
-    std::pair<int,int> configure_position(const XConfigureEvent& event,int x,int y) const {
-        if(event.send_event)return {event.x,event.y}; // ICCCM root-relative client origin.
-        if(!managed_windows)return {event.x+event.border_width,event.y+event.border_width};
-        return root_position(event.window,x,y);
+    bool panel_visible(size_t panel) const {return panel==0?show_eq:show_list;}
+    bool panel_attached(size_t panel) const {return docked[panel]&&panel_visible(panel);}
+
+    void request_player_size() {
+        const auto desired=std::make_pair(player_window_width,player_window_height);
+        if(player_resize||desired==observed_player_size)return;
+        player_resize=desired;
+        player_resize_deadline=std::chrono::steady_clock::now()+300ms;
+        XResizeWindow(d,main,desired.first,desired.second);
     }
-    void detect_dock(int id) {
-        if((id==1&&!show_eq)||(id==2&&!show_list))return;
+    void layout_panels(bool resize_player) {
+        const bool eq_attached=panel_attached(0),list_attached=panel_attached(1);
+        const bool playlist_right=list_attached&&!playlist_below_eq;
+        const bool playlist_below=list_attached&&playlist_below_eq;
+        const int left_height=mh+(eq_attached?eh:0);
+        if(resize_player){
+            const int width=mw+(playlist_right?floating_playlist_width:0);
+            const int height=playlist_right?std::max(left_height,floating_playlist_height):
+                left_height+(playlist_below?floating_playlist_height:0);
+            XSizeHints hints{};
+            hints.flags=PMinSize;
+            hints.min_width=480+(playlist_right?floating_playlist_width:0);
+            hints.min_height=185+(eq_attached?eh:0)+(playlist_below?floating_playlist_height:0);
+            XSetWMNormalHints(d,main,&hints);
+            player_window_width=width;
+            player_window_height=height;
+            request_player_size();
+        }
+        if(eq_attached){
+            ew=mw;
+            XMoveResizeWindow(d,embedded_panels[0],0,mh,ew,eh);
+        }
+        if(playlist_right){
+            lw=floating_playlist_width;
+            lh=player_window_height;
+            XMoveResizeWindow(d,embedded_panels[1],mw,0,lw,lh);
+        } else if(playlist_below){
+            lw=mw;
+            lh=floating_playlist_height;
+            XMoveResizeWindow(d,embedded_panels[1],0,left_height,lw,lh);
+        }
+    }
+    void set_docked(size_t panel,bool attach,bool relayout=true) {
+        if(docked[panel]==attach)return;
+        Window& active=panel==0?eq_win:list_win;
+        XUnmapWindow(d,active);
+        if(keyboard_panel==active)keyboard_panel=0;
+        docked[panel]=attach;
+        dock_after[panel]={};
+        floating_ready[panel]=false;
+        active=attach?embedded_panels[panel]:floating_panels[panel];
+        if(!attach){
+            if(panel==0)ew=floating_eq_width;
+            else {
+                lw=floating_playlist_width;
+                lh=floating_playlist_height;
+                playlist_below_eq=false;
+            }
+        }
+        if(relayout)layout_panels(true);
+        if(panel_visible(panel))XMapWindow(d,active);
+    }
+    void set_panel_visible(size_t panel,bool visible) {
+        (panel==0?show_eq:show_list)=visible;
+        Window window=panel==0?eq_win:list_win;
+        if(visible)XMapRaised(d,window);
+        else {
+            XUnmapWindow(d,window);
+            if(keyboard_panel==window)keyboard_panel=0;
+            floating_ready[panel]=false;
+            dock_after[panel]={};
+        }
+        layout_panels(true);
+    }
+    void detect_dock(size_t panel) {
+        if(!panel_visible(panel)||!floating_ready[panel]||docked[panel])return;
         int tolerance=16;
         const char* dpi=XGetDefault(d,"Xft","dpi");
         if(dpi){try{tolerance=std::clamp(int(std::stod(dpi)/96*16),12,38);}catch(...){}}
-        const Rect peer=rect_of(id);
-        int gap=tolerance+1,parent=-1,dx=0,dy=0;
-        for(int candidate=0;candidate<id;++candidate){
-            if(candidate==1&&!show_eq)continue;
-            const Rect base=rect_of(candidate);
-            const int h_overlap=std::min(base.x+base.w,peer.x+peer.w)-std::max(base.x,peer.x);
-            const int v_overlap=std::min(base.y+base.h,peer.y+peer.h)-std::max(base.y,peer.y);
-            auto consider=[&](int edge_gap,int move_x,int move_y){
-                if(std::abs(edge_gap)>=gap)return;
-                gap=std::abs(edge_gap);parent=candidate;dx=move_x;dy=move_y;
-            };
-            if(h_overlap>=std::min(base.w,peer.w)/3){
-                const int align=std::abs(base.x-peer.x)<=2*tolerance?base.x-peer.x:0;
-                const int below=base.y+base.h-peer.y,above=base.y-peer.y-peer.h;
-                consider(below,align,below);
-                consider(above,align,above);
-            }
-            if(v_overlap>=std::min(base.h,peer.h)/3){
-                const int align=std::abs(base.y-peer.y)<=2*tolerance?base.y-peer.y:0;
-                const int right=base.x+base.w-peer.x,left=base.x-peer.x-peer.w;
-                consider(right,right,align);
-                consider(left,left,align);
-            }
-        }
-        if(parent<0)return;
-        dock_parent[size_t(id-1)]=parent;
-        move_peer(id,dx,dy);
-    }
-    std::pair<int,int> peer_destination(int id) const {
-        const auto& requests=requested_positions[size_t(id-1)];
-        if(!requests.empty())return requests.back();
-        return id==1?std::make_pair(ex,ey):std::make_pair(lx,ly);
-    }
-    void move_peer(int id,int dx,int dy) {
-        if(!dx&&!dy)return;
-        auto [x,y]=peer_destination(id);
-        const int px=x+dx,py=y+dy;
-        Window w=id==1?eq_win:list_win;
-        auto& requests=requested_positions[size_t(id-1)];
-        // A window manager can acknowledge several queued positions during a drag.
-        if(requests.size()>=64)requests.pop_front();
-        requests.emplace_back(px,py);
-        // Move requests use frame coordinates. Cache the decorations so
-        // following a drag only queues a request and never waits for X11.
-        const auto& extents=frame_extents[size_t(id)];
-        if(managed_windows){
-            XEvent request{};
-            request.xclient.type=ClientMessage;
-            request.xclient.window=w;
-            request.xclient.message_type=moveresize_atom;
-            request.xclient.format=32;
-            request.xclient.data.l[0]=NorthWestGravity|(1<<8)|(1<<9)|(2<<12);
-            request.xclient.data.l[1]=px-extents.left;
-            request.xclient.data.l[2]=py-extents.top;
-            XSendEvent(d,RootWindow(d,screen),False,
-                       SubstructureRedirectMask|SubstructureNotifyMask,&request);
+        const Rect peer=rect_of(int(panel)+1);
+        const Rect frame=rect_of(0);
+        if(panel==0){
+            // The equalizer owns the slot below the player, even when a playlist
+            // already occupies the right side of the shared window.
+            const int edge=my+mh+(panel_attached(1)?0:frame_extents[0].bottom);
+            const int overlap=std::min(mx+mw,peer.x+peer.w)-std::max(mx,peer.x);
+            if(overlap>=std::min(mw,peer.w)/3&&std::abs(edge-peer.y)<=tolerance)
+                set_docked(panel,true);
         } else {
-            XMoveWindow(d,w,px-extents.left,py-extents.top);
+            const int bottom=my+mh+(panel_attached(0)?eh:0)+frame_extents[0].bottom;
+            const int overlap=std::min(bottom,peer.y+peer.h)-std::max(frame.y,peer.y);
+            if(overlap>=std::min(bottom-frame.y,peer.h)/3&&
+               std::abs(mx+mw+frame_extents[0].right-peer.x)<=tolerance){
+                playlist_below_eq=false;
+                set_docked(panel,true);
+            } else if(panel_attached(0)){
+                const int horizontal_overlap=std::min(mx+mw,peer.x+peer.w)-std::max(mx,peer.x);
+                if(horizontal_overlap>=std::min(mw,peer.w)/3&&std::abs(bottom-peer.y)<=tolerance){
+                    playlist_below_eq=true;
+                    set_docked(panel,true);
+                }
+            }
         }
-        // Playlist can be attached to EQ even when EQ is moved by the main.
-        if(id==1 && dock_parent[1]==1 && show_list)move_peer(2,dx,dy);
+    }
+    void update_player_size() {
+        // The manager may report stacking at the old size while our resize
+        // is still in flight. Keep that separate from a resize by the user.
+        XWindowAttributes geometry{};
+        if(!XGetWindowAttributes(d,main,&geometry))return;
+        const auto current=std::make_pair(geometry.width,geometry.height);
+        if(current==observed_player_size &&
+           (!player_resize||std::chrono::steady_clock::now()<player_resize_deadline))return;
+        observed_player_size=current;
+        const auto desired=std::make_pair(player_window_width,player_window_height);
+        if(player_resize && *player_resize!=desired){
+            player_resize.reset();
+            request_player_size();
+            return;
+        }
+        player_resize.reset();
+        if(current==desired)return;
+        mw=std::max(480,mw+current.first-desired.first);
+        mh=std::max(185,mh+current.second-desired.second);
+        player_window_width=current.first;
+        player_window_height=current.second;
+        layout_panels(false);
     }
     void configure_window(const XConfigureEvent& event) {
+        const auto settle=std::chrono::steady_clock::now()+140ms;
         if(event.window==main){
-            auto [nx,ny]=configure_position(event,mx,my);
-            int dx=nx-mx,dy=ny-my;
-            mx=nx;my=ny;mw=event.width;mh=event.height;
-            if((dx||dy) && show_eq && dock_parent[0]==0)move_peer(1,dx,dy);
-            if((dx||dy) && show_list && dock_parent[1]==0)move_peer(2,dx,dy);
-            if((dx||dy)&&!manual_link){
-                const auto settle=std::chrono::steady_clock::now()+140ms;
-                for(size_t i=0;i<dock_parent.size();++i)
-                    if(dock_parent[i]<0)dock_after[i]=settle;
+            auto [nx,ny]=root_position(main,mx,my);
+            if(nx!=mx||ny!=my){
+                mx=nx;my=ny;
+                for(size_t i=0;i<docked.size();++i)
+                    if(!docked[i]&&floating_ready[i])dock_after[i]=settle;
             }
-        } else if(event.window==eq_win || event.window==list_win){
-            int id=event.window==eq_win?1:2;
-            auto [nx,ny]=configure_position(event,id==1?ex:lx,id==1?ey:ly);
-            int &px=id==1?ex:lx,&py=id==1?ey:ly;
-            int dx=nx-px,dy=ny-py;
-            if(id==1){ew=event.width;eh=event.height;}
-            else {lw=event.width;lh=event.height;}
-            // A stacking or resize notification may arrive while a move is pending.
-            // Compare with the last observed position before treating it as a drag.
-            const size_t index=size_t(id-1);
-            auto& requests=requested_positions[index];
-            auto match=std::find(requests.rbegin(),requests.rend(),std::make_pair(nx,ny));
-            if(match==requests.rend()&&managed_windows&&(dx||dy)){
-                match=std::find_if(requests.rbegin(),requests.rend(),[&](const auto& position){
-                    return std::abs(nx-position.first)<=2 && std::abs(ny-position.second)<=2;
-                });
-            }
-            if(match!=requests.rend()){
-                px=nx;py=ny;
-                requests.erase(requests.begin(),match.base());
-                return;
-            }
-            if(!dx&&!dy)return;
-            px=nx;py=ny;
-            requests.clear();
-            dock_parent[index]=-1;
-            if(manual_link)manual_link=false;
-            if(id==1 && dock_parent[1]==1 && show_list)move_peer(2,dx,dy);
-            dock_after[index]=std::chrono::steady_clock::now()+140ms;
+            if(std::make_pair(event.width,event.height)!=observed_player_size)
+                update_player_size();
+            return;
+        }
+        for(size_t i=0;i<floating_panels.size();++i){
+            if(event.window!=floating_panels[i]||docked[i]||!floating_ready[i])continue;
+            int& x=i==0?ex:lx;
+            int& y=i==0?ey:ly;
+            auto [nx,ny]=root_position(event.window,x,y);
+            if(nx!=x||ny!=y){x=nx;y=ny;dock_after[i]=settle;}
+            if(i==0){ew=floating_eq_width=event.width;eh=event.height;}
+            else {lw=floating_playlist_width=event.width;lh=floating_playlist_height=event.height;}
+        }
+    }
+    void panel_mapped(Window window) {
+        for(size_t i=0;i<floating_panels.size();++i){
+            if(window!=floating_panels[i]||docked[i]||!panel_visible(i))continue;
+            int& x=i==0?ex:lx;
+            int& y=i==0?ey:ly;
+            std::tie(x,y)=root_position(window,x,y);
+            floating_ready[i]=true;
         }
     }
     void init_dnd() {
@@ -973,7 +1020,7 @@ struct App {
         uri_list=atom("text/uri-list");plain_text=atom("text/plain;charset=utf-8");
         drop_property=atom("CHINAMP_DND_DATA");incr=atom("INCR");
         long version=5;
-        for(Window w:{main,eq_win,list_win})
+        for(Window w:{main,eq_win,list_win,embedded_panels[0],embedded_panels[1]})
             XChangeProperty(d,w,xdnd_aware,XA_ATOM,32,PropModeReplace,
                             reinterpret_cast<unsigned char*>(&version),1);
     }
@@ -1031,13 +1078,9 @@ struct App {
         finish_drop(accepted);
     }
     void on_property(const XPropertyEvent& event) {
-        if(event.window==RootWindow(d,screen)&&event.atom==wm_check_atom){
-            refresh_window_manager();
-            return;
-        }
         if(event.atom==frame_extents_atom &&
-           (event.window==main||event.window==eq_win||event.window==list_win)){
-            const int id=event.window==main?0:event.window==eq_win?1:2;
+           (event.window==main||event.window==floating_panels[0]||event.window==floating_panels[1])){
+            const int id=event.window==main?0:event.window==floating_panels[0]?1:2;
             refresh_frame_extents(id,event.window);
             return;
         }
@@ -1098,7 +1141,8 @@ struct App {
     void draw_main(Window w) {
         fill(w,0,0,mw,mh,t.bg);
         header(w,mw,"chinAMP  /  Player");
-        button(w,mw-69,3,62,20,manual_link?"FREE":"LINK",manual_link);
+        const bool linked=docked[0]&&docked[1];
+        button(w,mw-69,3,62,20,linked?"FREE":"LINK",linked);
         size_t shown=(engine.active()||engine.ended())&&playing_index<playlist.files.size()
             ?playing_index:playlist.selected;
         std::string track=playlist.files.empty()?"Add music from the playlist":
@@ -1315,6 +1359,7 @@ struct App {
     void draw_eq(Window w){
         fill(w,0,0,ew,eh,t.bg);
         header(w,ew,"chinAMP  /  Equalizer");
+        if(docked[0])button(w,ew-69,3,62,20,"Float");
         button(w,11,34,64,24,engine.eq_on.load()?"ON":"OFF",engine.eq_on.load());
         button(w,80,34,65,24,"FLAT");
         button(w,150,34,65,24,"BASS");
@@ -1360,6 +1405,7 @@ struct App {
     void draw_list(Window w) {
         fill(w,0,0,lw,lh,t.bg);
         header(w,lw,"chinAMP  /  Playlist");
+        if(docked[1])button(w,lw-69,3,62,20,"Float");
         size_t show=visible();
         playlist.top=std::min(playlist.top,playlist.files.size()>show?playlist.files.size()-show:0);
         inset(w,11,32,lw-22,lh-130);
@@ -1420,7 +1466,8 @@ struct App {
         if(idx==0)draw_main(buffers[idx]);
         else if(idx==1)draw_eq(buffers[idx]);
         else draw_list(buffers[idx]);
-        outline(buffers[idx],0,0,width,height,focused==window?t.accent:t.frame);
+        const Window active_focus=focused==main&&keyboard_panel?keyboard_panel:focused;
+        outline(buffers[idx],0,0,width,height,active_focus==window?t.accent:t.frame);
         XCopyArea(d,buffers[idx],window,gc,0,0,unsigned(width),unsigned(height),0,0);
     }
     void redraw(){
@@ -1560,39 +1607,28 @@ struct App {
         }
     }
     void click(Window w,int x,int y,int button_number) {
+        if(button_number==1&&y<=26){
+            if(w==embedded_panels[0]&&x>=ew-74){set_docked(0,false);return;}
+            if(w==embedded_panels[1]&&x>=lw-74){set_docked(1,false);return;}
+        }
         if(w==main) {
             if(button_number!=1)return;
             if(y<=26 && x>=mw-74){
-                manual_link=!manual_link;
-                dock_after={};
-                if(manual_link){
-                    // Explicit fallback for KWin fractional scaling: align
-                    // decorated frames once, then preserve their offsets.
-                    auto base=rect_of(0),eq=rect_of(1),list=rect_of(2);
-                    dock_parent={{-1,-1}};
-                    int tx=base.x+(ex-eq.x);
-                    int ty=base.y+base.h+(ey-eq.y);
-                    auto [eq_x,eq_y]=peer_destination(1);
-                    if(show_eq)move_peer(1,tx-eq_x,ty-eq_y);
-                    int lxnew=base.x+base.w+(lx-list.x);
-                    int lynew=base.y+(ly-list.y);
-                    auto [list_x,list_y]=peer_destination(2);
-                    if(show_list)move_peer(2,lxnew-list_x,lynew-list_y);
-                    dock_parent={{0,0}};
-                } else dock_parent={{-1,-1}};
-                note=manual_link?"Panels snapped and linked":"Panels free";
+                const bool attach=!(docked[0]&&docked[1]);
+                set_docked(0,attach,false);
+                set_docked(1,attach,false);
+                layout_panels(true);
+                note=attach?"Panels linked":"Panels floating";
                 return;
             }
             int vizw=std::max(180,mw-300);
             if(y>=67&&y<=131&&x>=13&&x<=13+vizw){visual_mode=VisualMode((int(visual_mode)+1)%5);return;}
             if(y>=126&&y<=145&&x>=mw-127&&x<=mw-73) {
-                show_eq=!show_eq;
-                if(show_eq)XMapRaised(d,eq_win);else XUnmapWindow(d,eq_win);
+                set_panel_visible(0,!show_eq);
                 return;
             }
             if(y>=126&&y<=145&&x>=mw-67&&x<=mw-13) {
-                show_list=!show_list;
-                if(show_list)XMapRaised(d,list_win);else XUnmapWindow(d,list_win);
+                set_panel_visible(1,!show_list);
                 return;
             }
             int vx=13+std::max(180,mw-300)+13+44;
@@ -1696,7 +1732,7 @@ struct App {
     }
     void key(Window w,XKeyEvent event) {
         KeySym k=XLookupKeysym(&event,0);
-        if(k==XK_Escape){if(w==main)alive=false;return;}
+        if(k==XK_Escape){if(event.window==main)alive=false;return;}
         if(w==list_win) {
             size_t show=visible();
             if(k==XK_Up&&playlist.selected>0)--playlist.selected;
@@ -1726,8 +1762,8 @@ struct App {
                     if(Atom(e.xclient.data.l[0])==wm_delete&&
                        e.xclient.message_type==XInternAtom(d,"WM_PROTOCOLS",False)) {
                         if(e.xclient.window==main)alive=false;
-                        else if(e.xclient.window==eq_win){show_eq=false;XUnmapWindow(d,eq_win);}
-                        else if(e.xclient.window==list_win){show_list=false;XUnmapWindow(d,list_win);}
+                        else if(e.xclient.window==eq_win)set_panel_visible(0,false);
+                        else if(e.xclient.window==list_win)set_panel_visible(1,false);
                     } else if(e.xclient.message_type==xdnd_enter ||
                               e.xclient.message_type==xdnd_position||
                               e.xclient.message_type==xdnd_drop||
@@ -1741,8 +1777,13 @@ struct App {
                     focused=e.xfocus.window;
                 else if(e.type==FocusOut&&e.xfocus.mode==NotifyNormal&&focused==e.xfocus.window)
                     focused=0;
-                else if(e.type==ConfigureNotify)configure_window(e.xconfigure); else if(e.type==ButtonPress){
-                    raise_group(e.xbutton.window);
+                else if(e.type==ConfigureNotify)configure_window(e.xconfigure);
+                else if(e.type==MapNotify)panel_mapped(e.xmap.window);
+                else if(e.type==ButtonPress){
+                    const Window clicked=e.xbutton.window;
+                    const bool child=clicked==embedded_panels[0]||clicked==embedded_panels[1];
+                    keyboard_panel=child?clicked:0;
+                    if(!child)raise_group(clicked);
                     click(e.xbutton.window,e.xbutton.x,e.xbutton.y,e.xbutton.button);
                 }
                 else if(e.type==ButtonRelease){
@@ -1755,13 +1796,17 @@ struct App {
                     if(dragging_pitch)update_pitch_preview(e.xmotion.x);
                     if(dragging_speed)update_speed_preview(e.xmotion.x);
                 }
-                else if(e.type==KeyPress)key(e.xkey.window,e.xkey);
+                else if(e.type==KeyPress){
+                    const Window target=e.xkey.window==main&&keyboard_panel?keyboard_panel:e.xkey.window;
+                    key(target,e.xkey);
+                }
             }
             const auto now=Clock::now();
+            if(player_resize&&now>=player_resize_deadline)update_player_size();
             for(size_t i=0;i<dock_after.size();++i){
                 if(dock_after[i]==Clock::time_point{} || now<dock_after[i])continue;
                 dock_after[i]={};
-                if(!manual_link&&dock_parent[i]<0)detect_dock(int(i)+1);
+                detect_dock(i);
             }
             if(export_status.load()==2){
                 export_status.store(0);note="WAV saved in ~/Music/chinAMP Loops";
@@ -1793,7 +1838,8 @@ struct App {
         if(font)XFreeFont(d,font);
         for(Pixmap pm:buffers)if(pm)XFreePixmap(d,pm);
         XFreeGC(d,gc);
-        XDestroyWindow(d,list_win);XDestroyWindow(d,eq_win);XDestroyWindow(d,main);XCloseDisplay(d);
+        for(Window w:floating_panels)XDestroyWindow(d,w);
+        XDestroyWindow(d,main);XCloseDisplay(d);
     }
 };
 static int self_test() {
@@ -1817,7 +1863,7 @@ static int self_test() {
     for(int i=0;i<FFT_N;i++)samples[i]=float(std::sin(2*PI*13*i/FFT_N));
     auto spec=spectrum(samples);
     if(*std::max_element(spec.begin(),spec.end())<0.1f)return 14;
-    const char* fixture=std::getenv("LLAMA_LOOP_TEST_FILE");
+    const char* fixture=std::getenv("CHINAMP_LOOP_TEST_FILE");
     if(fixture){
         double boundary=find_matching_loop_end(fixture,0.,15.);
         double nearest=std::round(boundary/4.)*4.;
