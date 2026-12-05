@@ -1,4 +1,4 @@
-# chinAMP 0.5.6 for Linux
+# chinAMP 0.5.7 for Linux
 
 Small, independently written, three-panel audio player inspired by the *layout* of classic Winamp. This is **not** a port or distribution of Winamp source, executable code or skins. Original code is provided under this project's MIT licence; third-party tools and their owners are credited in `THIRD_PARTY.md`.
 
@@ -14,7 +14,7 @@ The player, equalizer and playlist use a dark purple palette. The player highlig
 
 ## Playback and session settings
 
-- **Output rate:** click **Output 48 kHz** or **Output 192 kHz** in the player header to switch. The change restarts the output stream at the current track position and preserves pause. If SDL rejects the high-rate stream, chinAMP can use 48 kHz. The desktop audio server and hardware can still resample the stream. The rate displayed below the track timer is the source file's rate.
+- **Output rate:** the player header shows the selected stream rate as **@48 kHz**, **@96 kHz**, or **@192 kHz**. Click it to cycle through the rates your audio device accepts. Changing rate restarts the stream at the current track position and preserves pause. The desktop audio server and hardware can still resample the stream. The rate below the timer describes the source file.
 - **Save and resume:** **Save** in the playlist and a normal quit save the playlist and `state.conf` in the chinAMP config directory. The session includes the output rate, volume, EQ and playback settings, shuffle, which files have played, window sizes, positions, dock layout, and the current track and time. Press **Play** to resume after reopening. The window manager can adjust a restored position to keep a panel reachable.
 
 - **Gapless playlist playback:** chinAMP queues decoded audio from the next track in the same stream and keeps the audio device open across automatic track changes. Silence present in the source stays audible. A/B looping and manual seeks use a separate restart path.
@@ -47,7 +47,7 @@ Download the [official appimagetool AppImage](https://github.com/AppImage/appima
 ```bash
 chmod +x "$HOME/Downloads/appimagetool-x86_64.AppImage"
 APPIMAGETOOL="$HOME/Downloads/appimagetool-x86_64.AppImage" ./scripts/build-appimage.sh
-./dist/chinAMP-0.5.6-x86_64.AppImage "$HOME/Music"
+./dist/chinAMP-0.5.7-x86_64.AppImage "$HOME/Music"
 ```
 
 The pipeline builds, runs the configured tests, stages the desktop entry and icon, and smoke-tests the AppImage. You can pass an output directory as its first argument. Run the full suite with `ctest --test-dir build-appimage --output-on-failure`. Install `xvfb` and `xauth` before configuring to include the X11 integration tests.

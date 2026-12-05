@@ -5,7 +5,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 export SDL_AUDIODRIVER=dummy
 
 printf 'This file contains no audio.\n' > "$tmp/damaged.wav"
-for rate in 48000 192000; do
+for rate in 48000 96000 192000; do
     # The 24-bit fixtures end in the middle of audio callbacks.
     ffmpeg -y -hide_banner -loglevel error -f lavfi \
         -i "aevalsrc=0.25|0.25:s=$rate,atrim=end_sample=$((rate/4+1))" \

@@ -72,6 +72,7 @@ int main(){
     std::this_thread::sleep_for(900ms);
     click(display,player,220,170); // Pause.
     click(display,player,350,12);  // Switch from 192 kHz to 48 kHz while paused.
+    click(display,player,350,12);  // Advance from 48 kHz to 96 kHz.
     std::this_thread::sleep_for(800ms);
 
     XEvent quit{};

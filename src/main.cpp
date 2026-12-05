@@ -51,7 +51,7 @@
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
-constexpr int STANDARD_RATE=48000, HIGH_RATE=192000, FFT_N=1024;
+constexpr int STANDARD_RATE=48000, MID_RATE=96000, HIGH_RATE=192000, FFT_N=1024;
 constexpr double PI=3.14159265358979323846;
 constexpr std::array<double,10> FREQ={60,170,310,600,1000,3000,6000,12000,14000,16000};
 static std::string trim(std::string s) {
@@ -539,7 +539,7 @@ public:
     std::string backend_error() const{return error_text;}
     int output_rate() const{return sample_rate;}
     void set_output_rate(int rate){
-        if((rate!=STANDARD_RATE&&rate!=HIGH_RATE)||rate==sample_rate)return;
+        if((rate!=STANDARD_RATE&&rate!=MID_RATE&&rate!=HIGH_RATE)||rate==sample_rate)return;
         stop(); // The decoder and callback read a stable rate until both stop.
         sample_rate=rate;
         pcm.resize(size_t(rate)*6);
@@ -652,7 +652,7 @@ private:
         desired.frequency=sample_rate;
         desired.format=0x8120; // AUDIO_F32LSB (IEEE float32 little-endian)
         desired.channels=2;
-        desired.samples=sample_rate==HIGH_RATE?2048:512;
+        desired.samples=uint16_t(512*(sample_rate/STANDARD_RATE));
         desired.callback=&Engine::audio_callback;
         desired.userdata=this;
         AudioSpec obtained{};
@@ -1567,8 +1567,8 @@ struct App {
         header(w,mw,"chinAMP  /  Player");
         const bool linked=docked[0]&&docked[1];
         button(w,mw-217,3,140,20,
-               "Output "+std::to_string(engine.output_rate()/1000)+" kHz",
-               engine.output_rate()==HIGH_RATE);
+               "@"+std::to_string(engine.output_rate()/1000)+" kHz",
+               engine.output_rate()!=STANDARD_RATE);
         button(w,mw-69,3,62,20,linked?"Free":"Link",linked);
         size_t shown=(engine.active()||engine.ended())&&playing_index<playlist.files.size()
             ?playing_index:playlist.selected;
@@ -1930,11 +1930,12 @@ struct App {
         playing_index=playlist.selected;
         engine.set_order(playlist.files,shuffle);
         if(engine.start(playing_index,seek,loop_enabled,paused))return true;
-        if(fallback&&engine.output_rate()==HIGH_RATE){
+        if(fallback&&engine.output_rate()!=STANDARD_RATE){
+            const auto unavailable=std::to_string(engine.output_rate()/1000)+" kHz unavailable";
             engine.set_output_rate(STANDARD_RATE);
             if(engine.start(playing_index,seek,loop_enabled,paused)){
-                note="192 kHz unavailable. Using 48 kHz.";
-                warn_output("192 kHz unavailable");
+                note=unavailable+". Using 48 kHz.";
+                warn_output(unavailable);
                 return true;
             }
         }
@@ -1943,28 +1944,35 @@ struct App {
         warn_output("Audio output unavailable");
         return false;
     }
-    void toggle_output_rate(){
+    static int next_output_rate(int rate){
+        if(rate==STANDARD_RATE)return MID_RATE;
+        return rate==MID_RATE?HIGH_RATE:STANDARD_RATE;
+    }
+    void cycle_output_rate(){
         sync_playback();
         const int previous=engine.output_rate();
-        const int requested=previous==STANDARD_RATE?HIGH_RATE:STANDARD_RATE;
         const bool playing=engine.active()&&playing_index<playlist.files.size();
         const bool paused=engine.is_paused();
         const double seek=engine.position();
         const size_t selection=playlist.selected;
         const auto saved_resume=resume;
-        engine.set_output_rate(requested);
         if(playing)playlist.selected=playing_index;
-        const bool accepted=playing?start_selected(seek,paused,false):engine.test_output();
-        if(accepted){
-            output_warning_until={};
-            note="Output: "+std::to_string(requested/1000)+" kHz";
-        } else {
+        bool accepted=false;
+        for(int requested=next_output_rate(previous);requested!=previous;requested=next_output_rate(requested)){
+            engine.set_output_rate(requested);
+            accepted=playing?start_selected(seek,paused,false):engine.test_output();
+            if(accepted){
+                output_warning_until={};
+                note="Output: "+std::to_string(requested/1000)+" kHz";
+                break;
+            }
+        }
+        if(!accepted){
             engine.set_output_rate(previous);
             const bool recovered=!playing||start_selected(seek,paused,false);
             if(recovered){
-                const std::string unavailable=std::to_string(requested/1000)+" kHz unavailable";
-                note=unavailable+". Kept "+std::to_string(previous/1000)+" kHz.";
-                warn_output(unavailable);
+                note="Other output rates unavailable. Kept "+std::to_string(previous/1000)+" kHz.";
+                warn_output("Other rates unavailable");
             }
         }
         if(!playing)resume=saved_resume;
@@ -2161,7 +2169,7 @@ struct App {
         if(w==main) {
             if(button_number!=1)return;
             if(y>=3&&y<23&&x>=mw-217&&x<mw-77){
-                toggle_output_rate();
+                cycle_output_rate();
                 return;
             }
             if(y<=26 && x>=mw-74){
@@ -2622,7 +2630,8 @@ static int self_test() {
     if(first&&second){
         Engine test;
         const char* rate_value=std::getenv("CHINAMP_TEST_RATE");
-        const int rate=rate_value&&std::string(rate_value)=="192000"?HIGH_RATE:STANDARD_RATE;
+        const std::string rate_setting=rate_value?rate_value:"";
+        const int rate=rate_setting=="192000"?HIGH_RATE:rate_setting=="96000"?MID_RATE:STANDARD_RATE;
         test.set_output_rate(rate);
         if(!test.backend_ready()||!test.test_output())return 26;
         test.stopping.store(false);
