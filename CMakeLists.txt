@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(chinAMP VERSION 0.5.4 LANGUAGES CXX)
+project(chinAMP VERSION 0.5.5 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -23,6 +23,8 @@ if(BASH_PROGRAM)
     add_test(NAME pitch_filter COMMAND "${BASH_PROGRAM}" "${CMAKE_SOURCE_DIR}/tests/test-pitch.sh")
     add_test(NAME gapless_playback COMMAND "${BASH_PROGRAM}" "${CMAKE_SOURCE_DIR}/tests/test-gapless.sh")
     set_tests_properties(gapless_playback PROPERTIES ENVIRONMENT "CHINAMP_PLAYER_BIN=$<TARGET_FILE:chinamp>")
+    add_test(NAME local_security COMMAND "${BASH_PROGRAM}" "${CMAKE_SOURCE_DIR}/tests/test-hardening.sh")
+    set_tests_properties(local_security PROPERTIES ENVIRONMENT "CHINAMP_PLAYER_BIN=$<TARGET_FILE:chinamp>")
 endif()
 
 # Optional integration test, with a real disposable X server.

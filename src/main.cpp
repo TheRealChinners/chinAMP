@@ -17,8 +17,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <iomanip>
+#include <iterator>
 #include <cassert>
 #include <mutex>
 #include <numeric>
@@ -28,6 +30,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <linux/fs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -40,6 +45,7 @@
 #include <tuple>
 #include <utility>
 #include <deque>
+#include "local_network.hpp"
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
@@ -70,53 +76,164 @@ static std::string home_cfg() {
 static std::string basename(const std::string& f) {
     return fs::path(f).filename().string();
 }
-// Fork+exec with explicit argument vector, never a shell: filenames cannot inject commands.
-static pid_t spawn(const std::vector<std::string>& cmd, int input, int output) {
-    pid_t pid=fork();
-    if(pid!=0) return pid;
-    if(input>=0 && dup2(input,STDIN_FILENO)<0) _exit(126);
-    if(output>=0 && dup2(output,STDOUT_FILENO)<0) _exit(126);
-    if(input>2) close(input);
-    if(output>2) close(output);
+static std::string find_executable(const std::string& command) {
+    const char* path=std::getenv("PATH");
+    if(!path)return {};
+    std::stringstream entries(path);
+    std::string directory;
+    while(std::getline(entries,directory,':')){
+        if(directory.empty()||directory.front()!='/')continue;
+        std::string candidate=directory+"/"+command;
+        if(access(candidate.c_str(),X_OK)==0)return candidate;
+    }
+    return {};
+}
+
+class LocalMedia {
+    int fd=-1;
+public:
+    explicit LocalMedia(const std::string& path){
+        if(path.find('\0')!=std::string::npos)return;
+        fd=open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOCTTY);
+        struct stat info{};
+        if(fd>=0&&(fstat(fd,&info)!=0||!S_ISREG(info.st_mode))){
+            close(fd);
+            fd=-1;
+        }
+    }
+    LocalMedia(const LocalMedia&)=delete;
+    LocalMedia& operator=(const LocalMedia&)=delete;
+    ~LocalMedia(){if(fd>=0)close(fd);}
+    int get() const{return fd;}
+};
+class TemporaryFile {
+    std::string path;
+    int fd;
+public:
+    explicit TemporaryFile(std::string pattern):path(std::move(pattern)),fd(mkostemp(path.data(),O_CLOEXEC)){}
+    TemporaryFile(const TemporaryFile&)=delete;
+    TemporaryFile& operator=(const TemporaryFile&)=delete;
+    ~TemporaryFile(){
+        if(fd<0)return;
+        close(fd);
+        unlink(path.c_str());
+    }
+    int get() const{return fd;}
+    const std::string& name() const{return path;}
+    bool publish_new(const fs::path& destination) const{
+        if(syscall(SYS_renameat2,AT_FDCWD,path.c_str(),AT_FDCWD,destination.c_str(),
+                   RENAME_NOREPLACE)==0)return true;
+        if(errno!=ENOSYS&&errno!=EINVAL&&errno!=EOPNOTSUPP)return false;
+        return link(path.c_str(),destination.c_str())==0;
+    }
+};
+static bool write_all(int fd,const std::string& text){
+    size_t offset=0;
+    while(offset<text.size()){
+        const auto written=write(fd,text.data()+offset,text.size()-offset);
+        if(written<0&&errno==EINTR)continue;
+        if(written<=0)return false;
+        offset+=size_t(written);
+    }
+    return true;
+}
+static bool valid_input_path(const std::string& path){
+    return !path.empty()&&path.size()<=4096&&path.find_first_of("\r\n")==std::string::npos&&
+           path.find('\0')==std::string::npos;
+}
+static constexpr const char* local_media_path="/proc/self/fd/0";
+static constexpr const char* audio_formats="aac,aiff,ape,asf,flac,mov,mp4,m4a,3gp,3g2,mj2,mp3,ogg,wav,wv";
+
+static pid_t spawn(const std::vector<std::string>& cmd,int input,int output) {
+    const auto executable=find_executable(cmd.front());
+    if(executable.empty())return -1;
     std::vector<char*> args;
-    for(const auto& s:cmd) args.push_back(const_cast<char*>(s.c_str()));
+    for(const auto& part:cmd)args.push_back(const_cast<char*>(part.c_str()));
     args.push_back(nullptr);
-    execvp(args[0],args.data());
-    _exit(127);
+    posix_spawn_file_actions_t actions;
+    if(posix_spawn_file_actions_init(&actions)!=0)return -1;
+    int error=0;
+    if(input>=0)error=posix_spawn_file_actions_adddup2(&actions,input,STDIN_FILENO);
+    if(!error&&output>=0)error=posix_spawn_file_actions_adddup2(&actions,output,STDOUT_FILENO);
+    if(!error)error=posix_spawn_file_actions_addclosefrom_np(&actions,3);
+    pid_t child=-1;
+    posix_spawnattr_t attributes;
+    if(!error){
+        error=posix_spawnattr_init(&attributes);
+        if(!error){
+            error=posix_spawnattr_setflags(&attributes,POSIX_SPAWN_SETPGROUP);
+            if(!error)error=posix_spawnattr_setpgroup(&attributes,0);
+            if(!error)error=posix_spawn(&child,executable.c_str(),&actions,&attributes,args.data(),environ);
+            posix_spawnattr_destroy(&attributes);
+        }
+    }
+    posix_spawn_file_actions_destroy(&actions);
+    return error?-1:child;
 }
-static std::string capture(const std::vector<std::string>& cmd) {
-    int pipes[2];
-    if(pipe(pipes)!=0) return {};
-    pid_t child=spawn(cmd,-1,pipes[1]); close(pipes[1]);
-    if(child<0) { close(pipes[0]); return {}; }
-    std::string result;
-    char buf[1024]; ssize_t n=0;
-    while((n=read(pipes[0],buf,sizeof(buf)))>0 && result.size()<1048576) result.append(buf,size_t(n));
-    close(pipes[0]); int status; while(waitpid(child,&status,0)<0 && errno==EINTR){}
-    return result;
-}
-static bool run_wait(const std::vector<std::string>& command){
-    pid_t child=spawn(command,-1,-1);
-    if(child<0)return false;
+
+using Clock=std::chrono::steady_clock;
+static bool cancelled(const std::atomic<bool>* cancel){return cancel&&cancel->load();}
+static bool finish_child(pid_t child,Clock::time_point deadline,const std::atomic<bool>* cancel){
     int status=0;
-    while(waitpid(child,&status,0)<0){if(errno!=EINTR)return false;}
-    return WIFEXITED(status)&&WEXITSTATUS(status)==0;
+    while(!cancelled(cancel)&&Clock::now()<deadline){
+        const pid_t done=waitpid(child,&status,WNOHANG);
+        if(done==child)return WIFEXITED(status)&&WEXITSTATUS(status)==0;
+        if(done<0&&errno!=EINTR)return false;
+        std::this_thread::sleep_for(5ms);
+    }
+    // The unreaped leader still owns its process ID, even if it has exited.
+    kill(-child,SIGKILL);
+    while(waitpid(child,&status,0)<0&&errno==EINTR){}
+    return false;
+}
+static std::string capture(const std::vector<std::string>& cmd,int input=-1,
+                           std::chrono::milliseconds timeout=10s,
+                           const std::atomic<bool>* cancel=nullptr) {
+    int pipes[2];
+    if(pipe2(pipes,O_CLOEXEC)!=0)return {};
+    const pid_t child=spawn(cmd,input,pipes[1]);
+    close(pipes[1]);
+    if(child<0){close(pipes[0]);return {};}
+    const auto deadline=timeout.count()?Clock::now()+timeout:Clock::time_point::max();
+    std::string result;
+    bool complete=false;
+    pollfd output{pipes[0],POLLIN,0};
+    while(!cancelled(cancel)&&Clock::now()<deadline){
+        const int ready=poll(&output,1,40);
+        if(ready<0&&errno!=EINTR)break;
+        if(ready<=0)continue;
+        char chunk[8192];
+        const ssize_t n=read(pipes[0],chunk,sizeof(chunk));
+        if(n<0&&errno==EINTR)continue;
+        if(n==0){complete=true;break;}
+        if(n<0||result.size()+size_t(n)>1024*1024)break;
+        result.append(chunk,size_t(n));
+    }
+    close(pipes[0]);
+    const bool ok=finish_child(child,complete?deadline:Clock::now(),cancel);
+    return complete&&ok?result:std::string{};
 }
 // Inexpensive loop-end suggestion: compare short waveform segments at A
 // and potential B boundaries. This is similarity search, NOT a BPM detector.
-static double find_matching_loop_end(const std::string& path,double start,double duration){
+static double find_matching_loop_end(const std::string& path,double start,double duration,
+                                     const std::atomic<bool>* cancel=nullptr){
     if(duration-start<2.3)return -1;
     double length=std::min(18.,duration-start);
     std::ostringstream pos,take;pos<<std::fixed<<std::setprecision(4)<<start;
     take<<std::fixed<<std::setprecision(4)<<length;
+    const LocalMedia input(path);
+    if(input.get()<0)return -1;
     auto audio=capture({"ffmpeg","-hide_banner","-loglevel","error","-nostdin",
-        "-ss",pos.str(),"-i",path,"-vn","-sn","-dn","-t",take.str(),
-        "-f","f32le","-ar","8000","-ac","1","pipe:1"});
+        "-ss",pos.str(),"-protocol_whitelist","file,pipe","-format_whitelist",audio_formats,
+        "-i",local_media_path,"-vn","-sn","-dn","-t",take.str(),
+        "-f","f32le","-ar","8000","-ac","1","pipe:1"},input.get(),10s,cancel);
     constexpr int SR=8000,N=512;
     size_t count=audio.size()/sizeof(float);
     if(count<size_t(2*SR+N))return -1;
     std::vector<float> samples(count);
     std::memcpy(samples.data(),audio.data(),count*sizeof(float));
+    for(auto& sample:samples)
+        sample=std::isfinite(sample)?std::clamp(sample,-32.f,32.f):0.f;
     double energy_a=0.;for(int i=0;i<N;i++)energy_a+=samples[size_t(i)]*samples[size_t(i)];
     if(energy_a<0.000001)return -1;
     double winner=-1e10;size_t best=0;
@@ -137,14 +254,10 @@ static double find_matching_loop_end(const std::string& path,double start,double
     if(best==0 || winner<.15)return -1;
     return start+double(best)/SR;
 }
-static bool exists_cmd(const char* cmd) {
-    const char* p=std::getenv("PATH"); if(!p) return false;
-    std::stringstream ss(p); std::string dir;
-    while(std::getline(ss,dir,':')) if(access((dir+"/"+cmd).c_str(),X_OK)==0) return true;
-    return false;
-}
+static bool exists_cmd(const char* cmd){return !find_executable(cmd).empty();}
 // RFC 8089 local file URI subset used by Dolphin/XDND. Remote URIs are rejected.
 static std::optional<std::string> drop_path(std::string uri) {
+    if(!valid_input_path(uri))return std::nullopt;
     uri=trim(uri);
     if(uri.rfind("file:",0)==0) {
         uri.erase(0,5);
@@ -158,7 +271,8 @@ static std::optional<std::string> drop_path(std::string uri) {
         }
         std::string decoded;
         for(size_t i=0;i<uri.size();i++) {
-            if(uri[i]=='%'&&i+2<uri.size()) {
+            if(uri[i]=='%') {
+                if(i+2>=uri.size())return std::nullopt;
                 auto hex=[](char c)->int{
                     if(c>='0'&&c<='9')return c-'0';
                     if(c>='a'&&c<='f')return c-'a'+10;
@@ -174,8 +288,7 @@ static std::optional<std::string> drop_path(std::string uri) {
         }
         uri=std::move(decoded);
     }
-    if(uri.empty()||uri[0]!='/')return std::nullopt;
-    if(uri.find('\0')!=std::string::npos)return std::nullopt;
+    if(!valid_input_path(uri)||uri[0]!='/')return std::nullopt;
     return uri;
 }
 struct AudioMetadata {
@@ -183,11 +296,12 @@ struct AudioMetadata {
     int samplerate=0,bitdepth=0;
     double duration=0;
 };
-static AudioMetadata read_metadata(const std::string& file){
+static std::optional<AudioMetadata> read_metadata(int input,const std::atomic<bool>* cancel){
     AudioMetadata info;
     auto result=capture({"ffprobe","-v","error","-select_streams","a:0",
+        "-protocol_whitelist","file,pipe","-format_whitelist",audio_formats,
         "-show_entries","stream=codec_name,sample_rate,bits_per_raw_sample,bits_per_sample:format=duration",
-        "-of","default=noprint_wrappers=1",file});
+        "-of","default=noprint_wrappers=1",local_media_path},input,5s,cancel);
     std::string codec,raw;int bits=0;
     std::stringstream lines(result);std::string line;
     while(std::getline(lines,line)){
@@ -204,6 +318,7 @@ static AudioMetadata read_metadata(const std::string& file){
             if(key=="bits_per_sample"&&val!="N/A"&&bits==0)bits=std::stoi(val);
         }catch(...){}
     }
+    if(codec.empty())return std::nullopt;
     info.bitdepth=bits;
     std::ostringstream display;
     if(bits>0)display<<bits<<"-bit ";
@@ -219,46 +334,77 @@ static AudioMetadata read_metadata(const std::string& file){
 struct Playlist {
     std::vector<std::string> files;
     size_t selected=0, top=0;
+    static constexpr size_t max_tracks=200000;
     void add_file(const std::string& input) {
+        if(files.size()>=max_tracks||!valid_input_path(input))return;
         std::error_code ec;
-        fs::path path=fs::absolute(fs::u8path(input),ec);
-        if(ec||!fs::exists(path,ec)) return;
-        if(fs::is_directory(path,ec)) {
+        const fs::path path=fs::absolute(fs::u8path(input),ec);
+        if(ec)return;
+        if(fs::is_directory(path,ec)){
             std::vector<std::string> additions;
-            fs::recursive_directory_iterator it(path,fs::directory_options::skip_permission_denied,ec), end;
-            for(;it!=end;it.increment(ec)) {
-                if(ec){ec.clear();continue;}
-                if(it->is_regular_file(ec)&&audio_file(it->path())) additions.push_back(it->path().string());
+            fs::recursive_directory_iterator it(path,fs::directory_options::skip_permission_denied,ec),end;
+            const size_t capacity=max_tracks-files.size();
+            for(size_t scanned=0;it!=end&&scanned<500000&&additions.size()<capacity;++scanned,it.increment(ec)){
+                if(ec)break;
+                if(it.depth()>=32)it.disable_recursion_pending();
+                if(it->is_regular_file(ec)&&audio_file(it->path())){
+                    auto name=it->path().string();
+                    if(valid_input_path(name))additions.push_back(std::move(name));
+                }
             }
             std::sort(additions.begin(),additions.end());
-            files.insert(files.end(),additions.begin(),additions.end());
-        } else if(lower(path.extension().string())==".m3u"||lower(path.extension().string())==".m3u8") {
-            std::ifstream f(path); std::string line;
-            while(std::getline(f,line)) {
-                line=trim(line);
-                if(line.empty()||line[0]=='#') continue;
+            files.insert(files.end(),std::make_move_iterator(additions.begin()),
+                         std::make_move_iterator(additions.end()));
+            return;
+        }
+        if(!fs::is_regular_file(path,ec))return;
+        const auto extension=lower(path.extension().string());
+        if(extension==".m3u"||extension==".m3u8"){
+            const LocalMedia input_file(path.string());
+            struct stat info{};
+            if(input_file.get()<0||fstat(input_file.get(),&info)!=0||
+               info.st_size<=0||info.st_size>16*1024*1024)return;
+            std::ifstream stream("/proc/self/fd/"+std::to_string(input_file.get()),std::ios::binary);
+            std::string contents(size_t(info.st_size),'\0');
+            stream.read(contents.data(),std::streamsize(contents.size()));
+            contents.resize(size_t(stream.gcount()));
+            if(contents.compare(0,3,"\xef\xbb\xbf")==0)contents.erase(0,3);
+            std::istringstream lines(std::move(contents));
+            std::string line;
+            while(files.size()<max_tracks&&std::getline(lines,line)){
+                line=trim(std::move(line));
+                if(!valid_input_path(line)||line[0]=='#'||line.find("://")!=std::string::npos)continue;
                 fs::path entry=fs::u8path(line);
-                if(!entry.is_absolute()) entry=path.parent_path()/entry;
-                // An M3U entry is an audio file, not another playlist.
-                if(fs::is_regular_file(entry,ec)) files.push_back(entry.lexically_normal().string());
+                if(!entry.is_absolute())entry=path.parent_path()/entry;
+                if(audio_file(entry)&&fs::is_regular_file(entry,ec)){
+                    auto name=entry.lexically_normal().string();
+                    if(valid_input_path(name))files.push_back(std::move(name));
+                }
             }
-        } else if(fs::is_regular_file(path,ec) && audio_file(path)) {
+        } else if(audio_file(path)&&valid_input_path(path.string())) {
             files.push_back(path.string());
         }
     }
     void remove_selected() {
-        if(files.empty()) return;
+        if(files.empty())return;
+        selected=std::min(selected,files.size()-1);
         files.erase(files.begin()+selected);
-        if(selected>=files.size()&&selected) --selected;
+        if(selected>=files.size()&&selected)--selected;
         top=std::min(top,selected);
     }
-    void save() const {
-        std::error_code ec; fs::create_directories(home_cfg(),ec);
-        std::ofstream f(home_cfg()+"/playlist.m3u8",std::ios::trunc);
-        f<<"#EXTM3U\n";
-        for(const auto& name:files) f<<name<<"\n";
+    bool save() const {
+        const std::string dir=home_cfg();
+        std::error_code ec;
+        fs::create_directories(dir,ec);
+        if(ec)return false;
+        const TemporaryFile output(dir+"/.playlist-XXXXXX");
+        if(output.get()<0||!write_all(output.get(),"#EXTM3U\n"))return false;
+        for(const auto& name:files){
+            if(valid_input_path(name)&&!write_all(output.get(),name+"\n"))return false;
+        }
+        return fsync(output.get())==0&&rename(output.name().c_str(),(dir+"/playlist.m3u8").c_str())==0;
     }
-    void load() { add_file(home_cfg()+"/playlist.m3u8"); }
+    void load() {add_file(home_cfg()+"/playlist.m3u8");}
     void ensure_visible(size_t visible) {
         if(files.empty()) {selected=top=0;return;}
         selected=std::min(selected,files.size()-1);
@@ -335,7 +481,7 @@ struct PlayingTrack {
 };
 class Engine {
     static constexpr size_t FIFO=262144, SCOPE_BUFFER=FFT_N*2;
-    static constexpr size_t PREROLL=RATE/2;
+    static constexpr size_t PREROLL=RATE; // Half a second of stereo PCM.
     friend int self_test();
     SDL sdl;
     uint32_t device=0;
@@ -350,7 +496,6 @@ class Engine {
     std::vector<std::string> order;
     bool shuffle_order=false;
     std::mt19937 sequence_rng{std::random_device{}()};
-    std::atomic<pid_t> decoder{0};
     std::atomic<uint64_t> frames{0};
     std::array<float,FIFO> pcm{};
     size_t read_at=0, write_at=0, stored=0;
@@ -445,9 +590,7 @@ public:
     }
     void stop() {
         stopping.store(true);paused.store(false);running.store(false);
-        pid_t pid=decoder.load();if(pid>0)kill(pid,SIGTERM);
         if(decode_thread.joinable())decode_thread.join();
-        decoder.store(0);
         if(device){sdl.close(device);device=0;}
         {
             std::lock_guard<std::mutex> g(pcm_lock);
@@ -575,16 +718,15 @@ private:
             complete.store(true);
         }
     }
-    uint64_t decode(PlayingTrack track) {
+    uint64_t decode(PlayingTrack track,int input) {
         int fds[2];
-        if(stopping.load()||pipe(fds)!=0)return 0;
+        if(stopping.load()||pipe2(fds,O_CLOEXEC)!=0)return 0;
         const double seek=track.seek;
-        const std::string& file=track.file;
         uint64_t decoded=0;
-        for(int fd:fds)fcntl(fd,F_SETFD,FD_CLOEXEC);
         std::ostringstream off;off<<std::fixed<<seek;
         std::vector<std::string> args={"ffmpeg","-hide_banner","-loglevel","error","-nostdin",
-            "-ss",off.str(),"-i",file,"-vn","-sn","-dn"};
+            "-ss",off.str(),"-protocol_whitelist","file,pipe","-format_whitelist",audio_formats,
+            "-i",local_media_path,"-vn","-sn","-dn"};
         std::vector<std::string> stages;
         if(vinyl_enabled.load()&&adeclick_available)
             stages.push_back("adeclick=window=55:overlap=75:arorder=2:threshold=3:burst=2");
@@ -612,29 +754,41 @@ private:
         }
         args.insert(args.end(),{"-f","f32le","-acodec","pcm_f32le",
                                 "-ar","44100","-ac","2","pipe:1"});
-        pid_t child=spawn(args,-1,fds[1]);
-        close(fds[1]);decoder.store(child);
+        const pid_t child=spawn(args,input,fds[1]);
+        close(fds[1]);
         if(child<0){close(fds[0]);return 0;}
         std::array<unsigned char,8192+8> data{};
         size_t carry=0;
-        while(!stopping.load()) {
+        pollfd output{fds[0],POLLIN,0};
+        auto idle_deadline=Clock::now()+8s;
+        bool eof=false;
+        while(!stopping.load()&&Clock::now()<idle_deadline) {
             // Keep just under three seconds of PCM available for the next decoder.
             bool room=false;
             {
                 std::lock_guard<std::mutex> lock(pcm_lock);
                 room=(FIFO-stored>=8192);
             }
-            if(!room){std::this_thread::sleep_for(3ms);continue;}
-            ssize_t count=read(fds[0],data.data()+carry,8192);
+            if(!room){
+                idle_deadline=Clock::now()+8s;
+                std::this_thread::sleep_for(3ms);
+                continue;
+            }
+            const int ready=poll(&output,1,40);
+            if(ready<0&&errno!=EINTR)break;
+            if(ready<=0)continue;
+            const ssize_t count=read(fds[0],data.data()+carry,8192);
             if(count<0&&errno==EINTR)continue;
-            if(count<=0)break;
+            if(count<=0){eof=count==0;break;}
+            idle_deadline=Clock::now()+8s;
             size_t available=carry+size_t(count),valid=available-(available%8);
             {
                 std::lock_guard<std::mutex> lock(pcm_lock);
                 if(!decoded&&valid)boundaries.push_back(track);
                 for(size_t i=0;i<valid;i+=4){
                     float x;std::memcpy(&x,data.data()+i,sizeof(float));
-                    pcm[write_at]=x;write_at=(write_at+1)%FIFO;
+                    pcm[write_at]=std::isfinite(x)?std::clamp(x,-32.f,32.f):0.f;
+                    write_at=(write_at+1)%FIFO;
                 }
                 stored+=valid/4;
                 decoded+=valid/8;
@@ -643,17 +797,19 @@ private:
             if(carry)std::memmove(data.data(),data.data()+valid,carry);
         }
         close(fds[0]);
-        if(stopping.load())kill(child,SIGTERM);
-        int status=0;while(waitpid(child,&status,0)<0&&errno==EINTR){}
-        decoder.store(0);
+        finish_child(child,eof?Clock::now()+1s:Clock::now(),&stopping);
         return decoded;
     }
     void decode_order(size_t index,std::string file,double seek){
         uint64_t written=0;
         size_t failures=0;
         while(!stopping.load()){
-            const auto metadata=read_metadata(file);
-            const uint64_t decoded=decode({index,file,metadata,written,seek});
+            const LocalMedia input(file);
+            uint64_t decoded=0;
+            if(input.get()>=0){
+                const auto metadata=read_metadata(input.get(),&stopping);
+                if(metadata)decoded=decode({index,file,*metadata,written,seek},input.get());
+            }
             written+=decoded;
             failures=decoded?0:failures+1;
             std::lock_guard<std::mutex> guard(order_lock);
@@ -743,8 +899,11 @@ struct App {
     bool loop_enabled=false,loop_a_set=false,loop_b_set=false;
     double loop_a=0.,loop_b=0.;
     std::thread export_worker;
+    std::atomic<bool> closing{false};
+    std::future<std::string> file_picker;
+    std::future<double> loop_search;
+    uint64_t loop_revision=0,search_revision=0;
     std::atomic<int> export_status{0}; // 0 idle, 1 running, 2 saved, -1 failed
-    std::string export_name;
     int pitch_preview=0;
     int drag_band=0;
     int mw=520,mh=190,ew=520,eh=257,lw=520,lh=360;
@@ -766,7 +925,9 @@ struct App {
     Atom xdnd_type_list=0,uri_list=0,plain_text=0,drop_property=0,incr=0;
     Window drop_source=0,drop_target=0;
     Atom drop_type=0;
+    static constexpr unsigned long max_drop_bytes=1024*1024;
     bool drop_incr=false;
+    Clock::time_point drop_deadline{};
     std::string drop_buffer;
     std::chrono::steady_clock::time_point last_raise{};
     Window last_raised=0;
@@ -777,9 +938,18 @@ struct App {
         if(XAllocNamedColor(d,DefaultColormap(d,screen),hex,&screen_color,&exact))return screen_color.pixel;
         return WhitePixel(d,screen);
     }
+    static int handle_x_error(Display* display,XErrorEvent* event){
+        // A drag source can close before its property is read or a reply is sent.
+        if(event->error_code==BadWindow)return 0;
+        char explanation[256]{};
+        XGetErrorText(display,event->error_code,explanation,sizeof(explanation));
+        std::cerr<<"X11: "<<explanation<<" (request "<<int(event->request_code)<<")\n";
+        return 0;
+    }
     bool init() {
         d=XOpenDisplay(nullptr);
         if(!d) {std::cerr<<"Unable to open X11 display. Run from a graphical session.\n";return false;}
+        XSetErrorHandler(handle_x_error);
         screen=DefaultScreen(d);
         t={color("#181125"),color("#694c91"),color("#251c39"),color("#493068"),
            color("#7551a3"),color("#faf5ff"),color("#c9b9dd"),color("#ccabff"),
@@ -1086,7 +1256,12 @@ struct App {
         if(!panel_visible(panel)||!floating_ready[panel]||docked[panel])return;
         int tolerance=16;
         const char* dpi=XGetDefault(d,"Xft","dpi");
-        if(dpi){try{tolerance=std::clamp(int(std::stod(dpi)/96*16),12,38);}catch(...){}}
+        if(dpi){
+            try {
+                const double scaled=std::stod(dpi)/96*16;
+                if(std::isfinite(scaled))tolerance=int(std::clamp(scaled,12.,38.));
+            } catch(...) {}
+        }
         const Rect peer=rect_of(int(panel)+1);
         const Rect frame=rect_of(0);
         if(panel==0){
@@ -1241,10 +1416,13 @@ struct App {
         XSendEvent(d,drop_source,False,NoEventMask,&reply);
         XFlush(d);
     }
+    void clear_drop(){
+        drop_hover=false;drop_source=0;drop_target=0;drop_type=0;
+        drop_incr=false;drop_deadline={};drop_buffer.clear();
+    }
     void finish_drop(bool ok) {
         reply_dnd(drop_target,xdnd_finished,ok);
-        drop_hover=false;drop_source=0;drop_target=0;drop_type=0;
-        drop_incr=false;drop_buffer.clear();
+        clear_drop();
     }
     void do_drop(const std::string& data) {
         size_t old=playlist.files.size();
@@ -1263,22 +1441,21 @@ struct App {
         }
     }
     void on_selection(const XSelectionEvent& event) {
-        if(event.selection!=xdnd_selection || event.requestor!=drop_target)return;
-        if(event.property==None){finish_drop(false);return;}
-        Atom actual=0;int fmt=0;unsigned long count=0,remaining=0;
+        if(drop_deadline==Clock::time_point{}||event.selection!=xdnd_selection||
+           event.requestor!=drop_target||event.target!=drop_type)return;
+        if(event.property!=drop_property){finish_drop(false);return;}
+        Atom actual=0;int format=0;unsigned long count=0,remaining=0;
         unsigned char* data=nullptr;
-        int rc=XGetWindowProperty(d,drop_target,drop_property,0,4*1024*1024,True,
-                AnyPropertyType,&actual,&fmt,&count,&remaining,&data);
-        if(rc!=Success){if(data)XFree(data);finish_drop(false);return;}
-        if(actual==incr) {
-            if(data)XFree(data);
+        const int result=XGetWindowProperty(d,drop_target,drop_property,0,max_drop_bytes/4,True,
+                AnyPropertyType,&actual,&format,&count,&remaining,&data);
+        if(result==Success&&actual==incr&&format==32&&count==1&&remaining==0&&data&&
+           *reinterpret_cast<const unsigned long*>(data)<=max_drop_bytes){
+            XFree(data);
             drop_incr=true;drop_buffer.clear();return;
         }
-        bool accepted=fmt==8&&remaining==0&&count<=16*1024*1024;
-        if(accepted){
-            drop_buffer.assign(reinterpret_cast<char*>(data),count);
-            do_drop(drop_buffer);
-        }
+        const bool accepted=result==Success&&actual==drop_type&&format==8&&remaining==0&&
+            count<=max_drop_bytes&&data&&count>0;
+        if(accepted)do_drop(std::string(reinterpret_cast<const char*>(data),count));
         if(data)XFree(data);
         finish_drop(accepted);
     }
@@ -1305,15 +1482,19 @@ struct App {
         if(data)XFree(data);
     }
     void on_dnd(const XClientMessageEvent& event) {
+        if(event.format!=32||event.data.l[0]==0)return;
         if(event.message_type==xdnd_enter) {
-            drop_source=Window(event.data.l[0]);drop_target=event.window;drop_type=0;
+            if(event.window!=main&&event.window!=eq_win&&event.window!=list_win)return;
+            if(drop_deadline!=Clock::time_point{})finish_drop(false);
+            else clear_drop();
+            drop_source=Window(event.data.l[0]);drop_target=event.window;
             std::vector<Atom> offered;
             if(event.data.l[1]&1) {
                 Atom ty;int format;unsigned long count,remaining;unsigned char* mem=nullptr;
                 if(XGetWindowProperty(d,drop_source,xdnd_type_list,0,1024,False,XA_ATOM,
                       &ty,&format,&count,&remaining,&mem)==Success && mem) {
                     auto* a=reinterpret_cast<Atom*>(mem);
-                    if(format==32)offered.assign(a,a+count);
+                    if(ty==XA_ATOM&&format==32&&remaining==0)offered.assign(a,a+count);
                     XFree(mem);
                 }
             } else for(int i=2;i<=4;i++)
@@ -1321,13 +1502,16 @@ struct App {
             for(Atom a:offered)if(a==uri_list)drop_type=uri_list;
             if(!drop_type)for(Atom a:offered)if(a==plain_text)drop_type=plain_text;
             drop_hover=(drop_type!=0);
+        } else if(Window(event.data.l[0])!=drop_source||event.window!=drop_target){
+            return;
         } else if(event.message_type==xdnd_position) {
-            drop_target=event.window;
             reply_dnd(event.window,xdnd_status,drop_type!=0);
         } else if(event.message_type==xdnd_leave) {
-            drop_hover=false;drop_source=drop_target=0;drop_type=0;
+            clear_drop();
         } else if(event.message_type==xdnd_drop) {
+            if(drop_deadline!=Clock::time_point{})return;
             if(!drop_type){finish_drop(false);return;}
+            drop_deadline=Clock::now()+8s;
             Time when=Time(event.data.l[2]);
             XConvertSelection(d,xdnd_selection,drop_type,drop_property,
                               event.window,when?when:CurrentTime);
@@ -1335,7 +1519,7 @@ struct App {
     }
     static std::string stamp(double seconds) {
         if(!std::isfinite(seconds)||seconds<0)seconds=0;
-        auto n=uint64_t(seconds);
+        const auto n=uint64_t(std::min(seconds,3155760000.));
         char s[64];
         if(n>=3600)std::snprintf(s,sizeof s,"%llu:%02llu:%02llu",
             (unsigned long long)(n/3600),(unsigned long long)((n/60)%60),(unsigned long long)(n%60));
@@ -1688,6 +1872,7 @@ struct App {
     }
     void start_selected(double seek=0) {
         if(playlist.files.empty())return;
+        ++loop_revision;
         if(playing_index!=playlist.selected){
             loop_enabled=loop_a_set=loop_b_set=false;
         }
@@ -1707,6 +1892,7 @@ struct App {
             index=size_t(found-playlist.files.begin());
         }
         if(index!=playing_index){
+            ++loop_revision;
             loop_enabled=loop_a_set=loop_b_set=false;
             engine.set_loop_segment(false);
             if(index<playlist.files.size())playlist.selected=index;
@@ -1726,18 +1912,40 @@ struct App {
         start_selected();
     }
     void open_files() {
-        std::string result;
-        if(exists_cmd("kdialog")) result=capture({"kdialog","--getopenfilename",".",
-            "Audio and playlists (*.mp3 *.flac *.ogg *.opus *.wav *.m4a *.aac *.wma *.mp4 *.ape *.wv *.m3u *.m3u8)","--multiple","--separate-output"});
-        else if(exists_cmd("zenity")) result=capture({"zenity","--file-selection","--multiple","--separator=\n"});
-        else {note="Use command line: chinamp ~/Music";return;}
-        std::stringstream ss(result);std::string name;
-        size_t previous=playlist.files.size();
-        while(std::getline(ss,name)) if(!trim(name).empty())playlist.add_file(trim(name));
-        if(playlist.files.size()>previous) {
-            playlist.selected=previous;playlist.ensure_visible(visible());
+        if(file_picker.valid())return;
+        std::vector<std::string> command;
+        if(exists_cmd("kdialog")){
+            command={"kdialog","--getopenfilename",".",
+                "Audio and playlists (*.mp3 *.flac *.ogg *.opus *.wav *.aiff *.aif *.m4a *.aac *.wma *.mp4 *.ape *.wv *.m3u *.m3u8)",
+                "--multiple","--separate-output"};
+        } else if(exists_cmd("zenity")){
+            command={"zenity","--file-selection","--multiple","--separator=\n"};
+        } else {
+            note="Use command line: chinamp ~/Music";
+            return;
+        }
+        file_picker=std::async(std::launch::async,[this,command]{
+            return capture(command,-1,0ms,&closing);
+        });
+    }
+    void poll_file_picker(){
+        if(!file_picker.valid()||file_picker.wait_for(0ms)!=std::future_status::ready)return;
+        std::istringstream paths(file_picker.get());
+        std::string path;
+        const size_t previous=playlist.files.size();
+        while(std::getline(paths,path))playlist.add_file(trim(std::move(path)));
+        if(playlist.files.size()>previous){
+            playlist.selected=previous;
+            playlist.ensure_visible(visible());
             engine.set_order(playlist.files,shuffle);
         }
+    }
+    void poll_loop_search(){
+        if(!loop_search.valid()||loop_search.wait_for(0ms)!=std::future_status::ready)return;
+        const double found=loop_search.get();
+        if(search_revision!=loop_revision)return;
+        if(found<=loop_a+.1){note="No convincing loop boundary";return;}
+        loop_b=found;loop_b_set=true;note="Suggested loop B (waveform matching)";
     }
     void apply_preset(int which) {
         static constexpr std::array<int,11> flat={0,0,0,0,0,0,0,0,0,0,0};
@@ -1790,11 +1998,13 @@ struct App {
         if(playlist.files.empty())return;
         double at=engine.position(),dur=engine.track_duration.load();
         if(which==0){
+            ++loop_revision;
             loop_a=std::clamp(at,0.,std::max(0.,dur-0.25));loop_a_set=true;
             loop_b_set=false;loop_enabled=false;engine.set_loop_segment(false);note="Loop A marked";
         } else if(which==1){
             if(!loop_a_set){note="Mark A first";return;}
             if(at<=loop_a+.1){note="B must be after A";return;}
+            ++loop_revision;
             loop_b=std::min(at,dur);loop_b_set=true;note="Loop B marked";
         } else if(which==2){
             if(!loop_a_set||!loop_b_set){note="Set A and B first";return;}
@@ -1802,10 +2012,15 @@ struct App {
             note=loop_enabled?"Loop enabled":"Loop disabled";
         } else if(which==3){
             if(!loop_a_set){note="Set A before finding B";return;}
-            size_t index=playing_index<playlist.files.size()?playing_index:playlist.selected;
-            double suggested=find_matching_loop_end(playlist.files[index],loop_a,dur);
-            if(suggested<=loop_a+.1){note="No convincing loop boundary";return;}
-            loop_b=suggested;loop_b_set=true;note="Suggested loop B (waveform matching)";
+            if(loop_search.valid())return;
+            const size_t index=playing_index<playlist.files.size()?playing_index:playlist.selected;
+            const auto path=playlist.files[index];
+            const double start=loop_a;
+            search_revision=loop_revision;
+            note="Finding loop B";
+            loop_search=std::async(std::launch::async,[this,path,start,dur]{
+                return find_matching_loop_end(path,start,dur,&closing);
+            });
         } else if(which==4){
             if(!loop_a_set||!loop_b_set||loop_b<=loop_a){note="Set A and B first";return;}
             if(export_status.load()==1){note="An export is already running";return;}
@@ -1821,20 +2036,29 @@ struct App {
             for(char& ch:name)if(ch=='/' || ch==char(92) || ch==char(10) || ch==char(13))ch='_';
             std::string base=name+" ["+stamp(loop_a)+"-"+stamp(loop_b)+"]";
             for(char& ch:base)if(ch==':')ch='-';
-            fs::path path=directory/(base+".wav");
-            for(int n=2;fs::exists(path);n++)path=directory/(base+" ("+std::to_string(n)+").wav");
             std::ostringstream start,duration;
             start<<std::fixed<<std::setprecision(5)<<loop_a;
             duration<<std::fixed<<std::setprecision(5)<<(loop_b-loop_a);
-            std::vector<std::string> args={"ffmpeg","-nostdin","-hide_banner","-loglevel","error","-n",
-                "-ss",start.str(),"-i",source,"-t",duration.str(),"-vn","-sn","-dn"};
+            std::vector<std::string> args={"ffmpeg","-nostdin","-hide_banner","-loglevel","error","-y",
+                "-ss",start.str(),"-protocol_whitelist","file,pipe","-format_whitelist",audio_formats,
+                "-i",local_media_path,"-t",duration.str(),"-vn","-sn","-dn"};
             if(engine.vinyl()&&engine.has_vinyl_support())
                 args.insert(args.end(),{"-af","adeclick=window=55:overlap=75:arorder=2:threshold=3:burst=2"});
-            args.insert(args.end(),{"-ac","2","-ar","44100","-c:a","pcm_s24le",path.string()});
-            export_name=path.string();export_status.store(1);note="Exporting 24-bit WAV...";
-            export_worker=std::thread([this,args,path]{
-                bool success=run_wait(args);
-                if(!success){std::error_code error;fs::remove(path,error);}
+            args.insert(args.end(),{"-ac","2","-ar","44100","-c:a","pcm_s24le","-f","wav","/proc/self/fd/1"});
+            export_status.store(1);note="Exporting 24-bit WAV...";
+            export_worker=std::thread([this,args,source,directory,base]{
+                const LocalMedia input(source);
+                const TemporaryFile output((directory/".loop-XXXXXX").string());
+                const pid_t child=input.get()>=0&&output.get()>=0?spawn(args,input.get(),output.get()):-1;
+                bool success=false;
+                if(child>=0&&finish_child(child,Clock::now()+10min,&closing)&&!closing.load()){
+                    for(int n=1;n<=1000;++n){
+                        const auto name=base+(n==1?"":" ("+std::to_string(n)+")")+".wav";
+                        const auto destination=directory/name;
+                        if(output.publish_new(destination)){success=true;break;}
+                        if(errno!=EEXIST)break;
+                    }
+                }
                 export_status.store(success?2:-1);
             });
         }
@@ -1890,7 +2114,7 @@ struct App {
                         else if(engine.is_paused())engine.pause_toggle();
                         break;
                     case 2:if(engine.active()&&!engine.is_paused())engine.pause_toggle();break;
-                    case 3:engine.stop();playing_index=size_t(-1);note="Stopped";break;
+                    case 3:engine.stop();++loop_revision;playing_index=size_t(-1);note="Stopped";break;
                     case 4:skip(1);break;
                     }
                 } else if(x>=13+5*(width+6)&&x<=13+5*(width+6)+82){
@@ -1945,8 +2169,8 @@ struct App {
                    x>=12+which*(bw+gap)+bw)return;
                 switch(which){
                 case 0:open_files();break;
-                case 1:engine.stop();playing_index=size_t(-1);playlist.remove_selected();break;
-                case 2:engine.stop();playing_index=size_t(-1);
+                case 1:engine.stop();++loop_revision;playing_index=size_t(-1);playlist.remove_selected();break;
+                case 2:engine.stop();++loop_revision;playing_index=size_t(-1);
                        playlist.files.clear();playlist.selected=playlist.top=0;break;
                 case 3:{
                     std::string current=playing_index<playlist.files.size()?
@@ -1961,7 +2185,7 @@ struct App {
                     engine.set_order(playlist.files,shuffle);
                     break;
                 }
-                case 4:playlist.save();note="Playlist saved";break;
+                case 4:note=playlist.save()?"Playlist saved":"Could not save playlist";break;
                 }
             }
         }
@@ -1978,7 +2202,7 @@ struct App {
             else if(k==XK_Home)playlist.selected=0;
             else if(k==XK_End&&!playlist.files.empty())playlist.selected=playlist.files.size()-1;
             else if(k==XK_Return||k==XK_KP_Enter)start_selected();
-            else if(k==XK_Delete){engine.stop();playing_index=size_t(-1);playlist.remove_selected();}
+            else if(k==XK_Delete){engine.stop();++loop_revision;playing_index=size_t(-1);playlist.remove_selected();}
             else if(k==XK_a||k==XK_A)open_files();
             playlist.ensure_visible(show);
         } else {
@@ -1993,7 +2217,9 @@ struct App {
         pollfd x_input{ConnectionNumber(d),POLLIN,0};
         while(alive) {
             sync_playback();
-            while(XPending(d)) {
+            poll_file_picker();
+            poll_loop_search();
+            for(int batch=0;batch<64&&alive&&XPending(d);++batch){
                 XEvent e;XNextEvent(d,&e);
                 if(e.type==ClientMessage){
                     if(Atom(e.xclient.data.l[0])==wm_delete&&
@@ -2040,6 +2266,7 @@ struct App {
                 }
             }
             const auto now=Clock::now();
+            if(drop_deadline!=Clock::time_point{}&&now>=drop_deadline)finish_drop(false);
             if(player_resize&&now>=player_resize_deadline)update_player_size();
             if(eq_resize_height&&now>=eq_resize_deadline)update_eq_size();
             for(size_t i=0;i<dock_after.size();++i){
@@ -2075,7 +2302,11 @@ struct App {
                 poll(&x_input,1,int(std::max(wait,0ms).count()));
             }
         }
-        playlist.save();engine.stop();
+        closing.store(true);
+        if(file_picker.valid())file_picker.wait();
+        if(loop_search.valid())loop_search.wait();
+        if(!playlist.save())std::cerr<<"Could not save playlist\n";
+        engine.stop();
         if(export_worker.joinable())export_worker.join();
         if(font_set)XFreeFontSet(d,font_set);
         if(font)XFreeFont(d,font);
@@ -2106,12 +2337,32 @@ static int self_test() {
     for(int i=0;i<FFT_N;i++)samples[i]=float(std::sin(2*PI*13*i/FFT_N));
     auto spec=spectrum(samples);
     if(*std::max_element(spec.begin(),spec.end())<0.1f)return 14;
+    if(const char* fixture=std::getenv("CHINAMP_HARDENING_FIXTURE")){
+        for(int family:{AF_INET,AF_INET6}){
+            const int fd=socket(family,SOCK_STREAM|SOCK_CLOEXEC,0);
+            if(fd>=0){close(fd);return 20;}
+            if(errno!=EAFNOSUPPORT)return 21;
+        }
+        int pair[2];
+        if(socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair)!=0)return 22;
+        close(pair[0]);close(pair[1]);
+        if(drop_path("file:///tmp/invalid%")||drop_path("file:///tmp/line%0Abreak.wav"))return 23;
+        Playlist imported;
+        imported.add_file(fixture);
+        if(imported.files.size()!=1||basename(imported.files.front())!="good.wav"||!imported.save())return 24;
+        const auto begin=Clock::now();
+        capture({"sleep","5"},-1,100ms);
+        if(Clock::now()-begin>2s)return 25;
+        std::cout<<"PASS: direct IP sockets blocked, local sockets allowed, input and save checks passed\n";
+    }
     const char* first=std::getenv("CHINAMP_GAPLESS_FIRST");
     const char* second=std::getenv("CHINAMP_GAPLESS_SECOND");
     if(first&&second){
         Engine test;
         test.volume.store(100);
-        test.set_order({first,second},false);
+        const char* damaged=std::getenv("CHINAMP_GAPLESS_DAMAGED");
+        test.set_order(damaged?std::vector<std::string>{first,damaged,second}:
+                               std::vector<std::string>{first,second},false);
         test.decode_thread=std::thread([&]{test.decode_order(0,first,0.);});
         const auto deadline=std::chrono::steady_clock::now()+6s;
         bool ready=false;
@@ -2156,6 +2407,10 @@ static int self_test() {
 }
 int main(int argc,char** argv) {
     std::signal(SIGPIPE,SIG_IGN);
+    if(!restrict_to_local_sockets()){
+        std::cerr<<"Unable to restrict chinAMP to local sockets: "<<std::strerror(errno)<<"\n";
+        return 1;
+    }
     if(argc==2&&std::string(argv[1])=="--self-test")return self_test();
     if(argc==2&&std::string(argv[1])=="--help") {
         std::cout<<"chinAMP native Linux audio player\nUsage: chinamp [music files, folders or M3U playlists]\n"

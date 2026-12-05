@@ -1,4 +1,4 @@
-# chinAMP 0.5.4 for Linux
+# chinAMP 0.5.5 for Linux
 
 Small, independently written, three-panel audio player inspired by the *layout* of classic Winamp. This is **not** a port or distribution of Winamp source, executable code or skins. Original code is provided under this project's MIT licence; third-party tools and their owners are credited in `THIRD_PARTY.md`.
 
@@ -26,6 +26,10 @@ The player, equalizer and playlist use a dark purple palette. The player highlig
 - **Source format:** source bit-depth (when meaningful and available) and source sampling rate (e.g. `24-bit / 44.1 kHz`) shown under the time counter. For lossy formats, a codec name appears instead of inventing a PCM bit depth.
 - Corrected the volume hitbox to match the drawn slider. Preserved post-EQ stereo VU bars and peak hold.
 
+## Network access
+
+chinAMP and its playback helpers cannot open IP sockets. The runtime still permits local Unix sockets for X11 and audio. Files on SMB or NFS shares are supported through their mounted filesystem paths. Streaming URLs and network resource references in media are excluded, and chinAMP gives FFmpeg verified regular files and restricts its input formats and protocols. Obtaining source, dependencies, and AppImage tools is a separate build-time operation.
+
 ## Build an AppImage on Kubuntu
 
 A Git repository or CI account is optional. From the extracted source directory, install the build and playback dependencies:
@@ -40,7 +44,7 @@ Download the [official appimagetool AppImage](https://github.com/AppImage/appima
 ```bash
 chmod +x "$HOME/Downloads/appimagetool-x86_64.AppImage"
 APPIMAGETOOL="$HOME/Downloads/appimagetool-x86_64.AppImage" ./scripts/build-appimage.sh
-./dist/chinAMP-0.5.4-x86_64.AppImage "$HOME/Music"
+./dist/chinAMP-0.5.5-x86_64.AppImage "$HOME/Music"
 ```
 
 The pipeline builds, runs the configured tests, stages the desktop entry and icon, and smoke-tests the AppImage. You can pass an output directory as its first argument. Run the full suite with `ctest --test-dir build-appimage --output-on-failure`. Install `xvfb` and `xauth` before configuring to include the X11 integration tests.
