@@ -1,4 +1,4 @@
-# chinAMP 0.5.3 for Linux
+# chinAMP 0.5.4 for Linux
 
 Small, independently written, three-panel audio player inspired by the *layout* of classic Winamp. This is **not** a port or distribution of Winamp source, executable code or skins. Original code is provided under this project's MIT licence; third-party tools and their owners are credited in `THIRD_PARTY.md`.
 
@@ -6,21 +6,23 @@ Small, independently written, three-panel audio player inspired by the *layout* 
 
 ## Docking
 
-Click **LINK** to put the equalizer below the player and the playlist on the right. Dragging a floating panel near its designated edge also attaches it. For a vertical layout, dock the EQ first, then drag the playlist below the EQ. Docked panels share the player's native window and move with its title bar. Click **Float** on a docked panel to detach it, or **FREE** on the player to detach both.
+Click **Link** to put the equalizer below the player and the playlist on the right. You can also drag panels into place in any order. The EQ attaches below the player. The playlist can attach to the player on its right or below it, or below a floating EQ. If you dock the EQ after docking the playlist below the player, the playlist moves down to make room. Each attached group shares one native window. Use **Float** on a panel to detach it, or **Free** on the player to release both panels from the player.
 
 ## chinAMP skin
 
 The player, equalizer and playlist use a dark purple palette. The player highlights the current transport state, and the playlist uses a cyan label for the playing track. Playlists are stored in `$XDG_CONFIG_HOME/chinamp/playlist.m3u8`, or `~/.config/chinamp/playlist.m3u8` when `XDG_CONFIG_HOME` is unset. Use **Add** to import an existing M3U playlist.
 
-## Playback features from v0.5
+## Playback
+
+- **Gapless playlist playback:** chinAMP queues decoded audio from the next track in the same stream and keeps the audio device open across automatic track changes. Silence present in the source stays audible. A/B looping and manual seeks use a separate restart path.
 
 - **Two genuinely different playback controls:**
-  - **PITCH** (top EQ slider): −15% to +15% musical pitch **without** changing tempo, using the system FFmpeg Rubber Band filter (if present).
-  - **DECK SPEED** (second EQ slider): −15% to +15% true turntable-style speed control. Faster playback becomes shorter and higher pitched, slower playback becomes longer and lower pitched. Uses `asetrate` + `aresample`, not Rubber Band time stretching. Both controls can be combined. Right-click either slider to reset to 0%.
-- **VINYL ON/OFF:** optional conservative, hard-coded de-click filter (`adeclick=window=55:overlap=75:arorder=2:threshold=3:burst=2`) for short impulse clicks in recordings. This is *repair*, not an artificial vinyl crackle effect. It is not guaranteed to remove all surface noise and can soften some transients. Requires a system FFmpeg build with `adeclick` enabled.
-- **A/B loops:** Playlist window has SET A, SET B, LOOP, FIND B and WAV buttons. Mark two points from the playing track; turn on LOOP to repeat. Playback looping currently **restarts the FFmpeg decoder**, with an audible gap possible; it is *not gapless* or sample-accurate. `FIND B` uses a bounded 8 kHz mono waveform-comparison search to suggest a similar-sounding boundary 2–16 seconds after A; it is a heuristic, **not** automatic BPM, beat-grid or downbeat detection. Manually check the result.
-- **WAV export:** the marked A–B segment exports asynchronously to `~/Music/chinAMP Loops/` as a **stereo 44.1 kHz 24-bit PCM WAV**. The exported source is at **original speed/pitch**, not the current playback adjustments. If VINYL is enabled, its de-click filter also processes the export. Existing filenames receive numbered suffixes and are not overwritten. An actual X11 GUI A/B→WAV export test is included.
-- **Less bass-dominated spectrogram:** still logarithmic in frequency, with a gentle high-frequency tilt, darker floor and slower time history (~65 ms per column) so the tiny display retains more of the vocals/treble. Click the visualizer to cycle SCOPE → SPECTRUM → SPECTROGRAM → ANALOGUE VU → STEREO PHASE.
+  - **Pitch** (top EQ slider): −15% to +15% musical pitch **without** changing tempo, using the system FFmpeg Rubber Band filter (if present).
+  - **Deck speed** (second EQ slider): −15% to +15% true turntable-style speed control. Faster playback becomes shorter and higher pitched, slower playback becomes longer and lower pitched. Uses `asetrate` + `aresample`, not Rubber Band time stretching. Both controls can be combined. Right-click either slider to reset to 0%.
+- **Vinyl:** optional conservative, hard-coded de-click filter (`adeclick=window=55:overlap=75:arorder=2:threshold=3:burst=2`) for short impulse clicks in recordings. This is *repair*, not an artificial vinyl crackle effect. It is not guaranteed to remove all surface noise and can soften some transients. Requires a system FFmpeg build with `adeclick` enabled.
+- **A/B loops:** Playlist window has **Set A**, **Set B**, **Loop**, **Find B** and **WAV** buttons. Mark two points from the playing track; turn on **Loop** to repeat. Playback looping currently **restarts the FFmpeg decoder**, with an audible gap possible; it is *not gapless* or sample-accurate. **Find B** uses a bounded 8 kHz mono waveform-comparison search to suggest a similar-sounding boundary 2–16 seconds after A; it is a heuristic, **not** automatic BPM, beat-grid or downbeat detection. Manually check the result.
+- **WAV export:** the marked A–B segment exports asynchronously to `~/Music/chinAMP Loops/` as a **stereo 44.1 kHz 24-bit PCM WAV**. The exported source is at **original speed/pitch**, not the current playback adjustments. If **Vinyl** is enabled, its de-click filter also processes the export. Existing filenames receive numbered suffixes and are not overwritten. An actual X11 GUI A/B→WAV export test is included.
+- **Less bass-dominated spectrogram:** still logarithmic in frequency, with a gentle high-frequency tilt, darker floor and slower time history (~65 ms per column) so the tiny display retains more of the vocals/treble. Click the visualizer to cycle Scope → Spectrum → Spectrogram → VU → Stereo phase.
 - **Source format:** source bit-depth (when meaningful and available) and source sampling rate (e.g. `24-bit / 44.1 kHz`) shown under the time counter. For lossy formats, a codec name appears instead of inventing a PCM bit depth.
 - Corrected the volume hitbox to match the drawn slider. Preserved post-EQ stereo VU bars and peak hold.
 
@@ -38,7 +40,7 @@ Download the [official appimagetool AppImage](https://github.com/AppImage/appima
 ```bash
 chmod +x "$HOME/Downloads/appimagetool-x86_64.AppImage"
 APPIMAGETOOL="$HOME/Downloads/appimagetool-x86_64.AppImage" ./scripts/build-appimage.sh
-./dist/chinAMP-0.5.3-x86_64.AppImage "$HOME/Music"
+./dist/chinAMP-0.5.4-x86_64.AppImage "$HOME/Music"
 ```
 
 The pipeline builds, runs the configured tests, stages the desktop entry and icon, and smoke-tests the AppImage. You can pass an output directory as its first argument. Run the full suite with `ctest --test-dir build-appimage --output-on-failure`. Install `xvfb` and `xauth` before configuring to include the X11 integration tests.
@@ -82,7 +84,7 @@ These pass on a Debian-based Linux test environment. **They do not establish cor
 - Stereo output VU bars are measured after EQ and volume, displayed in dBFS with peak hold.
 - The source track time counter uses decoded output duration multiplied by the deck-speed ratio to report approximate original-source position. Hardware buffer latency can affect the precision of the display.
 - Local MP3, FLAC, Ogg, Opus, WAV, M4A, AAC, WMA and other formats supported by FFmpeg. Recursive folder loading and local M3U/M3U8 are supported. No telemetry or DRM.
-- WAV export is a **new file**. Original files are never modified. `FIND B` may suggest a loop that does not match a musical bar; please verify with your ears.
+- WAV export is a **new file**. Original files are never modified. **Find B** may suggest a loop that does not match a musical bar; please verify with your ears.
 - No ReplayGain, gapless loop engine, live beat detection, audio-reactive animation shaders or custom skinnable borderless window management yet. No claim of fully automatic vinyl restoration.
 - The provided x86-64 binary is experimental and may differ from Kubuntu's shared library versions. Building on Kubuntu is preferred.
 

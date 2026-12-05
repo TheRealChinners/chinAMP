@@ -4,6 +4,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 using namespace std::chrono_literals;
@@ -68,9 +69,17 @@ static bool check(bool ok,const char* description){
     return ok;
 }
 
+static XErrorHandler default_error;
+static int handle_x_error(Display* d,XErrorEvent* event){
+    // SDL may destroy its temporary window between the tree and name queries.
+    if(event->error_code==BadWindow)return 0;
+    return default_error(d,event);
+}
+
 int main(){
     Display* d=XOpenDisplay(nullptr);
     if(!d)return 1;
+    default_error=XSetErrorHandler(handle_x_error);
     const Window root=DefaultRootWindow(d);
     Window main=0,eq=0,playlist=0;
     if(!wait_for([&]{
@@ -116,10 +125,10 @@ int main(){
     ok=check(wait_for([&]{return viewable(d,dock_eq)&&viewable(d,dock_list);}),
              "LINK attaches both panels")&&ok;
 
-    click(d,main,420,135);
+    click(d,main,360,135);
     ok=check(wait_for([&]{return !viewable(d,dock_eq)&&viewable(d,dock_list);}),
              "EQ toggle hides the embedded panel")&&ok;
-    click(d,main,420,135);
+    click(d,main,360,135);
     ok=check(wait_for([&]{return viewable(d,dock_eq)&&follows_exactly();}),
              "EQ toggle restores the same dock position")&&ok;
 
@@ -142,6 +151,37 @@ int main(){
     ok=check(wait_for([&]{
         return viewable(d,dock_list)&&position(d,dock_list)==std::make_pair(x,y+470);
     }),"Playlist stacks below the EQ in its own slot")&&ok;
+    click(d,main,548,12);
+    if(!wait_for([&]{return viewable(d,eq)&&viewable(d,playlist);}))return 6;
+    move(d,eq,840,100);
+    move(d,playlist,x,y+214);
+    ok=check(wait_for([&]{
+        return viewable(d,dock_list)&&position(d,dock_list)==std::make_pair(x,y+213);
+    }),"Playlist docks directly below the player while the EQ is floating")&&ok;
+    move(d,main,x+18,y+7);
+    std::tie(x,y)=position(d,main);
+    ok=check(position(d,dock_list)==std::make_pair(x,y+213),
+             "Playlist stays attached without the EQ")&&ok;
+    move(d,eq,x,y+574);
+    ok=check(wait_for([&]{
+        return viewable(d,dock_eq)&&position(d,dock_list)==std::make_pair(x,y+470);
+    }),"Adding the EQ moves the playlist into the next slot")&&ok;
+
+    click(d,main,548,12);
+    if(!wait_for([&]{return viewable(d,eq)&&viewable(d,playlist);}))return 7;
+    move(d,eq,820,72);
+    move(d,playlist,820,333);
+    ok=check(wait_for([&]{return named(d,eq,"chinAMP - Playlist")==dock_list;}),
+             "Playlist docks under a floating EQ")&&ok;
+    move(d,eq,790,90);
+    auto eq_origin=position(d,eq);
+    ok=check(position(d,dock_list)==std::make_pair(eq_origin.first,eq_origin.second+257),
+             "Playlist moves with the floating EQ")&&ok;
+    move(d,eq,x,y+214);
+    ok=check(wait_for([&]{
+        return viewable(d,dock_eq)&&named(d,main,"chinAMP - Playlist")==dock_list&&
+               position(d,dock_list)==std::make_pair(x,y+470);
+    }),"The EQ and its playlist join the player together")&&ok;
     XCloseDisplay(d);
     return ok?0:5;
 }
