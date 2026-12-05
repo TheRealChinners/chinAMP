@@ -20,6 +20,7 @@
 #include <future>
 #include <iostream>
 #include <iomanip>
+#include <locale>
 #include <iterator>
 #include <cassert>
 #include <mutex>
@@ -44,12 +45,13 @@
 #include <limits>
 #include <tuple>
 #include <utility>
+#include <unordered_set>
 #include <deque>
 #include "local_network.hpp"
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
-constexpr int RATE=44100, FFT_N=1024;
+constexpr int STANDARD_RATE=48000, HIGH_RATE=192000, FFT_N=1024;
 constexpr double PI=3.14159265358979323846;
 constexpr std::array<double,10> FREQ={60,170,310,600,1000,3000,6000,12000,14000,16000};
 static std::string trim(std::string s) {
@@ -416,8 +418,8 @@ struct Playlist {
 struct Biquad {
     // Audio EQ Cookbook peaking filter, normalized a0.
     double b0=1,b1=0,b2=0,a1=0,a2=0,z1=0,z2=0;
-    void set(double hz,double db) {
-        double A=std::pow(10,db/40), w=2*PI*hz/RATE, alpha=std::sin(w)/2.0;
+    void set(double hz,double db,int rate=STANDARD_RATE) {
+        double A=std::pow(10,db/40), w=2*PI*hz/rate, alpha=std::sin(w)/2.0;
         double a0=1+alpha/A;
         b0=(1+alpha*A)/a0; b1=-2*std::cos(w)/a0; b2=(1-alpha*A)/a0;
         a1=-2*std::cos(w)/a0; a2=(1-alpha/A)/a0;
@@ -478,10 +480,11 @@ struct PlayingTrack {
     AudioMetadata metadata;
     uint64_t first_frame;
     double seek;
+    bool reported_played=false;
 };
 class Engine {
-    static constexpr size_t FIFO=262144, SCOPE_BUFFER=FFT_N*2;
-    static constexpr size_t PREROLL=RATE; // Half a second of stereo PCM.
+    static constexpr size_t SCOPE_BUFFER=FFT_N*2;
+    int sample_rate=STANDARD_RATE;
     friend int self_test();
     SDL sdl;
     uint32_t device=0;
@@ -497,7 +500,7 @@ class Engine {
     bool shuffle_order=false;
     std::mt19937 sequence_rng{std::random_device{}()};
     std::atomic<uint64_t> frames{0};
-    std::array<float,FIFO> pcm{};
+    std::vector<float> pcm=std::vector<float>(STANDARD_RATE*6);
     size_t read_at=0, write_at=0, stored=0;
     std::mutex pcm_lock;
     std::array<float,SCOPE_BUFFER> recent{},recent_left{},recent_right{};
@@ -534,12 +537,25 @@ public:
     int pitch() const{return pitch_percent.load();}
     int set_pitch(int value){return pitch_percent.exchange(std::clamp(value,-15,15));}
     std::string backend_error() const{return error_text;}
+    int output_rate() const{return sample_rate;}
+    void set_output_rate(int rate){
+        if((rate!=STANDARD_RATE&&rate!=HIGH_RATE)||rate==sample_rate)return;
+        stop(); // The decoder and callback read a stable rate until both stop.
+        sample_rate=rate;
+        pcm.resize(size_t(rate)*6);
+    }
+    bool test_output(){
+        if(!open_audio())return false;
+        sdl.close(device);
+        device=0;
+        return true;
+    }
     bool ended() const{return complete.load();}
     bool active() const{return running.load();}
     bool is_paused() const{return paused.load();}
     double position() const{
         const uint64_t played=frames.load();
-        return start_offset.load()+double(played-std::min(played,displayed_start))/RATE*
+        return start_offset.load()+double(played-std::min(played,displayed_start))/sample_rate*
             (1.+speed_percent.load()/100.);
     }
     std::array<float,FFT_N> sample_snapshot() {
@@ -570,10 +586,18 @@ public:
         loop_segment=enabled;
         loop_track_start=displayed_start;
     }
-    std::optional<PlayingTrack> take_track_change(){
+    std::optional<PlayingTrack> take_track_change(std::vector<std::string>& heard){
         std::lock_guard<std::mutex> guard(pcm_lock);
         const uint64_t played=frames.load();
-        while(boundaries.size()>1&&boundaries[1].first_frame<played)boundaries.pop_front();
+        while(!boundaries.empty()){
+            auto& first=boundaries.front();
+            if(first.first_frame<played&&!first.reported_played){
+                heard.push_back(first.file);
+                first.reported_played=true;
+            }
+            if(boundaries.size()<2||boundaries[1].first_frame>=played)break;
+            boundaries.pop_front();
+        }
         if(boundaries.empty()||(displayed_track&&boundaries.front().first_frame==displayed_start))
             return std::nullopt;
         const auto& track=boundaries.front();
@@ -606,38 +630,44 @@ public:
         old_levels.fill(999);old_enabled=false;
         left={};right={};
     }
-    void start(size_t index,double seek=0,bool repeat_segment=false) {
+    bool start(size_t index,double seek=0,bool repeat_segment=false,bool start_paused=false) {
         stop();
-        if(index>=order.size())return;
+        if(index>=order.size()||!open_audio())return false;
         const std::string file=order[index];
-        stopping.store(false);paused.store(false);
-        frames.store(0);start_offset.store(seek);
+        stopping.store(false);
+        paused.store(start_paused);
+        frames.store(0);
+        start_offset.store(seek);
         track_duration.store(0);
         loop_segment=repeat_segment;
-        complete.store(false);decoder_done.store(false);
+        running.store(true);
+        decode_thread=std::thread([this,index,file,seek]{decode_order(index,file,seek);});
+        if(!start_paused)sdl.pause(device,0);
+        return true;
+    }
+private:
+    bool open_audio(){
+        error_text.clear();
         AudioSpec desired{};
-        desired.frequency=RATE;
+        desired.frequency=sample_rate;
         desired.format=0x8120; // AUDIO_F32LSB (IEEE float32 little-endian)
         desired.channels=2;
-        desired.samples=512; // 11.6ms callback; exact device settings requested
+        desired.samples=sample_rate==HIGH_RATE?2048:512;
         desired.callback=&Engine::audio_callback;
         desired.userdata=this;
         AudioSpec obtained{};
         device=sdl.open(nullptr,0,&desired,&obtained,0);
-        if(!device) {
+        if(!device){
             error_text=std::string("Audio device: ")+sdl.error();
-            std::cerr<<error_text<<"\n";
-            stopping.store(true);return;
+            return false;
         }
-        if(obtained.frequency!=RATE||obtained.channels!=2||obtained.format!=0x8120){
-            error_text="SDL2 did not honour requested audio format";
-            sdl.close(device);device=0;stopping.store(true);return;
+        if(obtained.frequency!=sample_rate||obtained.channels!=2||obtained.format!=desired.format){
+            error_text="Audio device did not accept the requested format";
+            sdl.close(device);device=0;
+            return false;
         }
-        running.store(true);
-        decode_thread=std::thread([this,index,file,seek]{decode_order(index,file,seek);});
-        sdl.pause(device,0);
+        return true;
     }
-private:
     static void audio_callback(void* userdata,unsigned char* stream,int bytes) {
         auto* self=static_cast<Engine*>(userdata);
         self->render(reinterpret_cast<float*>(stream),size_t(std::max(0,bytes))/sizeof(float));
@@ -650,7 +680,7 @@ private:
         {
             std::lock_guard<std::mutex> lock(pcm_lock);
             if(!primed){
-                if(stored<PREROLL&&!decoder_done.load())return;
+                if(stored<size_t(sample_rate)&&!decoder_done.load())return;
                 primed=true;
             }
             size_t available=std::min(float_count,stored)&~size_t(1);
@@ -669,7 +699,7 @@ private:
                 }
             }
             n=available;
-            for(size_t i=0;i<n;i++){out[i]=pcm[read_at];read_at=(read_at+1)%FIFO;}
+            for(size_t i=0;i<n;i++){out[i]=pcm[read_at];read_at=(read_at+1)%pcm.size();}
             stored-=n;
             frames.fetch_add(n/2);
             drained=at_loop_boundary||(stored==0&&decoder_done.load());
@@ -677,15 +707,16 @@ private:
         bool enabled=eq_on.load();
         int settings[11];for(int i=0;i<11;i++)settings[i]=eq[i].load();
         for(int j=0;j<10;j++)if(settings[j+1]!=old_levels[j+1]||enabled!=old_enabled){
-            left[j].set(FREQ[j],enabled?settings[j+1]:0);
-            right[j].set(FREQ[j],enabled?settings[j+1]:0);
+            left[j].set(FREQ[j],enabled?settings[j+1]:0,sample_rate);
+            right[j].set(FREQ[j],enabled?settings[j+1]:0,sample_rate);
         }
         std::copy(settings,settings+11,old_levels.begin());
         old_enabled=enabled;
         double pre=std::pow(10.,double(enabled?settings[0]:0)/20.);
         double gain=volume.load()/100.0*pre;
         std::array<float,1024> visual{},visual_l{},visual_r{};
-        size_t got=n/2;
+        const size_t got=n/2,visual_step=size_t(sample_rate/STANDARD_RATE);
+        size_t visual_count=0;
         float max_l=0.f,max_r=0.f;
         for(size_t i=0;i<got;i++){
             float l=out[i*2],r=out[i*2+1];
@@ -695,18 +726,19 @@ private:
             r=float(std::clamp(double(r)*gain,-1.0,1.0));
             out[i*2]=l;out[i*2+1]=r;
             max_l=std::max(max_l,std::abs(l));max_r=std::max(max_r,std::abs(r));
-            if(i<visual.size()){
-                visual[i]=std::abs(l)>=std::abs(r)?l:r;
-                visual_l[i]=l;visual_r[i]=r;
+            if(i%visual_step==0&&visual_count<visual.size()){
+                visual[visual_count]=std::abs(l)>=std::abs(r)?l:r;
+                visual_l[visual_count]=l;
+                visual_r[visual_count++]=r;
             }
         }
         // Stereo measurements are taken AFTER the EQ, preamp and volume.
         // Callback-level attack, 150-250ms-like release via exponential decay.
         meter_l.store(std::max(max_l,meter_l.load()*0.92f));
         meter_r.store(std::max(max_r,meter_r.load()*0.92f));
-        if(got){
+        if(visual_count){
             std::lock_guard<std::mutex> lock(recent_lock);
-            for(size_t i=0;i<std::min(got,visual.size());i++){
+            for(size_t i=0;i<visual_count;i++){
                 recent[cursor]=visual[i];
                 recent_left[cursor]=visual_l[i];
                 recent_right[cursor]=visual_r[i];
@@ -733,12 +765,11 @@ private:
         const int speed=speed_percent.load();
         if(speed!=0){
             // Deck-speed effect: changing sample rate affects BOTH pitch
-            // and duration. Restore 44.1kHz only after the rate trick.
-            double factor=1.+speed/100.;
-            char rate[110];std::snprintf(rate,sizeof(rate),"asetrate=%.2f",RATE*factor);
-            stages.push_back("aresample=44100");
-            stages.push_back(rate);
-            stages.push_back("aresample=44100");
+            // and duration. Restore the output rate after the rate change.
+            const auto rate=std::to_string(sample_rate);
+            stages.push_back("aresample="+rate);
+            stages.push_back("asetrate="+std::to_string(sample_rate*(100+speed)/100));
+            stages.push_back("aresample="+rate);
         }
         const int pitch=pitch_percent.load();
         if(pitch && rubberband_available){
@@ -753,7 +784,7 @@ private:
             args.insert(args.end(),{"-af",filters});
         }
         args.insert(args.end(),{"-f","f32le","-acodec","pcm_f32le",
-                                "-ar","44100","-ac","2","pipe:1"});
+                                "-ar",std::to_string(sample_rate),"-ac","2","pipe:1"});
         const pid_t child=spawn(args,input,fds[1]);
         close(fds[1]);
         if(child<0){close(fds[0]);return 0;}
@@ -767,7 +798,7 @@ private:
             bool room=false;
             {
                 std::lock_guard<std::mutex> lock(pcm_lock);
-                room=(FIFO-stored>=8192);
+                room=(pcm.size()-stored>=8192);
             }
             if(!room){
                 idle_deadline=Clock::now()+8s;
@@ -788,7 +819,7 @@ private:
                 for(size_t i=0;i<valid;i+=4){
                     float x;std::memcpy(&x,data.data()+i,sizeof(float));
                     pcm[write_at]=std::isfinite(x)?std::clamp(x,-32.f,32.f):0.f;
-                    write_at=(write_at+1)%FIFO;
+                    write_at=(write_at+1)%pcm.size();
                 }
                 stored+=valid/4;
                 decoded+=valid/8;
@@ -848,8 +879,8 @@ static std::array<float,24> spectrum(const std::array<float,FFT_N>& samples) {
     }
     std::array<float,24> result{};
     for(int k=0;k<24;k++) {
-        int lo=std::max(1,int(40*std::pow(450.,double(k)/24)*FFT_N/RATE));
-        int hi=std::min(FFT_N/2-1,int(40*std::pow(450.,double(k+1)/24)*FFT_N/RATE)+1);
+        int lo=std::max(1,int(40*std::pow(450.,double(k)/24)*FFT_N/STANDARD_RATE));
+        int hi=std::min(FFT_N/2-1,int(40*std::pow(450.,double(k+1)/24)*FFT_N/STANDARD_RATE)+1);
         double peak=0;
         for(int i=lo;i<=hi;i++)peak=std::max(peak,std::abs(v[i]));
         result[k]=float(std::clamp((20*std::log10(peak/FFT_N+1e-6)+65)/65,0.0,1.0));
@@ -910,6 +941,8 @@ struct App {
     int mx=120,my=85,ex=120,ey=298,lx=650,ly=85;
     std::chrono::steady_clock::time_point last_click{};
     size_t click_track=size_t(-1), playing_index=size_t(-1);
+    std::optional<std::pair<size_t,double>> resume;
+    std::unordered_set<std::string> played_files;
     VisualMode visual_mode=VIS_SPECTRUM;
     std::array<float,24> level{},peak{};
     std::array<std::array<float,24>,160> spectrogram{};
@@ -933,6 +966,8 @@ struct App {
     Window last_raised=0;
     std::mt19937 rng{std::random_device{}()};
     std::string note="Drop files or select Add";
+    std::string output_warning;
+    Clock::time_point output_warning_until{};
     unsigned long color(const char* hex) {
         XColor exact{},screen_color{};
         if(XAllocNamedColor(d,DefaultColormap(d,screen),hex,&screen_color,&exact))return screen_color.pixel;
@@ -1029,15 +1064,15 @@ struct App {
     void show_windows() {
         // Initialize docking from client origins, including the X11 border.
         std::tie(mx,my)=root_position(main,mx,my);
-        std::tie(ex,ey)=root_position(eq_win,ex,ey);
-        std::tie(lx,ly)=root_position(list_win,lx,ly);
+        std::tie(ex,ey)=root_position(floating_panels[0],ex,ey);
+        std::tie(lx,ly)=root_position(floating_panels[1],lx,ly);
 
         frame_extents_atom=XInternAtom(d,"_NET_FRAME_EXTENTS",False);
 
         // Accept window moves only once decoder and audio setup has finished.
         XMapWindow(d,main);
-        XMapWindow(d,eq_win);
-        XMapWindow(d,list_win);
+        if(show_eq)XMapWindow(d,eq_win);
+        if(show_list)XMapWindow(d,list_win);
         XFlush(d);
     }
     void fill(Window w,int x,int y,int width,int height,unsigned long c) {
@@ -1531,6 +1566,9 @@ struct App {
         fill(w,0,0,mw,mh,t.bg);
         header(w,mw,"chinAMP  /  Player");
         const bool linked=docked[0]&&docked[1];
+        button(w,mw-217,3,140,20,
+               "Output "+std::to_string(engine.output_rate()/1000)+" kHz",
+               engine.output_rate()==HIGH_RATE);
         button(w,mw-69,3,62,20,linked?"Free":"Link",linked);
         size_t shown=(engine.active()||engine.ended())&&playing_index<playlist.files.size()
             ?playing_index:playlist.selected;
@@ -1667,7 +1705,9 @@ struct App {
         inset(w,rx,viz_top,vu_x-rx-5,36);
         scroll_text(w,rx+7,viz_top+16,stamp(engine.position())+" / "+stamp(engine.track_duration.load()),
              t.green,vu_x-rx-16);
-        scroll_text(w,rx+7,viz_top+31,current_meta.caption,t.dim,vu_x-rx-16);
+        const bool show_warning=Clock::now()<output_warning_until;
+        scroll_text(w,rx+7,viz_top+31,show_warning?output_warning:current_meta.caption,
+                    show_warning?t.yellow:t.dim,vu_x-rx-16);
         text(w,rx+3,119,"Vol.",t.dim,40);
         const int volx=rx+44,volw=vu_x-volx-5;
         inset(w,volx,108,volw,15);
@@ -1804,9 +1844,11 @@ struct App {
             int row=int(i-playlist.top),y=36+row*20;
             if(i==playlist.selected)fill(w,15,y-2,lw-44,19,t.blue);
             else if(row%2)fill(w,15,y-2,lw-44,19,t.low);
-            std::string marker=(engine.active()&&i==playing_index)?"> ":". ";
+            const bool playing=engine.active()&&i==playing_index;
+            const bool heard=played_files.count(playlist.files[i])!=0;
+            const std::string marker=playing?"> ":heard?". Played: ":". ";
             scroll_text(w,20,y+12,std::to_string(i+1)+marker+basename(playlist.files[i]),
-                 i==playing_index&&engine.active()?t.cyan:t.txt,lw-56);
+                        playing?t.cyan:heard?t.dim:t.txt,lw-56);
         }
         if(playlist.files.empty()){
             const int bottom=lh-119;
@@ -1870,21 +1912,69 @@ struct App {
         if(show_eq)draw_surface(1,eq_win,ew,eh);
         if(show_list)draw_surface(2,list_win,lw,lh);
     }
-    void start_selected(double seek=0) {
-        if(playlist.files.empty())return;
+    void warn_output(std::string message){
+        output_warning=std::move(message);
+        output_warning_until=Clock::now()+6s;
+    }
+    bool start_selected(double seek=-1,bool paused=false,bool fallback=true) {
+        if(playlist.files.empty())return false;
+        playlist.ensure_visible(visible());
+        if(seek<0)seek=resume&&resume->first==playlist.selected?resume->second:0.;
+        resume.reset();
         ++loop_revision;
         if(playing_index!=playlist.selected){
             loop_enabled=loop_a_set=loop_b_set=false;
         }
         current_meta={};
-        playlist.ensure_visible(visible());
-        note="Playing";
+        note=paused?"Paused":"Playing";
         playing_index=playlist.selected;
         engine.set_order(playlist.files,shuffle);
-        engine.start(playlist.selected,seek,loop_enabled);
+        if(engine.start(playing_index,seek,loop_enabled,paused))return true;
+        if(fallback&&engine.output_rate()==HIGH_RATE){
+            engine.set_output_rate(STANDARD_RATE);
+            if(engine.start(playing_index,seek,loop_enabled,paused)){
+                note="192 kHz unavailable. Using 48 kHz.";
+                warn_output("192 kHz unavailable");
+                return true;
+            }
+        }
+        resume=std::make_pair(playing_index,seek);
+        note=engine.backend_error();
+        warn_output("Audio output unavailable");
+        return false;
+    }
+    void toggle_output_rate(){
+        sync_playback();
+        const int previous=engine.output_rate();
+        const int requested=previous==STANDARD_RATE?HIGH_RATE:STANDARD_RATE;
+        const bool playing=engine.active()&&playing_index<playlist.files.size();
+        const bool paused=engine.is_paused();
+        const double seek=engine.position();
+        const size_t selection=playlist.selected;
+        const auto saved_resume=resume;
+        engine.set_output_rate(requested);
+        if(playing)playlist.selected=playing_index;
+        const bool accepted=playing?start_selected(seek,paused,false):engine.test_output();
+        if(accepted){
+            output_warning_until={};
+            note="Output: "+std::to_string(requested/1000)+" kHz";
+        } else {
+            engine.set_output_rate(previous);
+            const bool recovered=!playing||start_selected(seek,paused,false);
+            if(recovered){
+                const std::string unavailable=std::to_string(requested/1000)+" kHz unavailable";
+                note=unavailable+". Kept "+std::to_string(previous/1000)+" kHz.";
+                warn_output(unavailable);
+            }
+        }
+        if(!playing)resume=saved_resume;
+        playlist.selected=selection;
+        playlist.ensure_visible(visible());
     }
     void sync_playback(){
-        const auto track=engine.take_track_change();
+        std::vector<std::string> heard;
+        const auto track=engine.take_track_change(heard);
+        for(auto& song:heard)played_files.insert(std::move(song));
         if(!track)return;
         size_t index=track->index;
         if(index>=playlist.files.size()||playlist.files[index]!=track->file){
@@ -1909,7 +1999,7 @@ struct App {
             size_t x=dist(rng);if(x>=base)++x;playlist.selected=x;
         } else if(direction>0)playlist.selected=(base+1)%playlist.files.size();
         else playlist.selected=base?base-1:playlist.files.size()-1;
-        start_selected();
+        start_selected(0);
     }
     void open_files() {
         if(file_picker.valid())return;
@@ -1961,8 +2051,8 @@ struct App {
     void restart_at_current_position(){
         if(playing_index>=playlist.files.size()||!engine.active())return;
         bool paused=engine.is_paused();double seek=engine.position();
-        playlist.selected=playing_index;start_selected(seek);
-        if(paused)engine.pause_toggle();
+        playlist.selected=playing_index;
+        start_selected(seek,paused);
     }
     void update_speed_preview(int x){
         const int sx=287,sw=std::max(80,ew-sx-17);
@@ -2070,6 +2160,10 @@ struct App {
         }
         if(w==main) {
             if(button_number!=1)return;
+            if(y>=3&&y<23&&x>=mw-217&&x<mw-77){
+                toggle_output_rate();
+                return;
+            }
             if(y<=26 && x>=mw-74){
                 const bool attach=!(docked[0]&&docked[1]);
                 set_docked(0,attach,false);
@@ -2114,7 +2208,7 @@ struct App {
                         else if(engine.is_paused())engine.pause_toggle();
                         break;
                     case 2:if(engine.active()&&!engine.is_paused())engine.pause_toggle();break;
-                    case 3:engine.stop();++loop_revision;playing_index=size_t(-1);note="Stopped";break;
+                    case 3:engine.stop();resume.reset();++loop_revision;playing_index=size_t(-1);note="Stopped";break;
                     case 4:skip(1);break;
                     }
                 } else if(x>=13+5*(width+6)&&x<=13+5*(width+6)+82){
@@ -2169,8 +2263,8 @@ struct App {
                    x>=12+which*(bw+gap)+bw)return;
                 switch(which){
                 case 0:open_files();break;
-                case 1:engine.stop();++loop_revision;playing_index=size_t(-1);playlist.remove_selected();break;
-                case 2:engine.stop();++loop_revision;playing_index=size_t(-1);
+                case 1:engine.stop();resume.reset();++loop_revision;playing_index=size_t(-1);playlist.remove_selected();break;
+                case 2:engine.stop();resume.reset();++loop_revision;playing_index=size_t(-1);
                        playlist.files.clear();playlist.selected=playlist.top=0;break;
                 case 3:{
                     std::string current=playing_index<playlist.files.size()?
@@ -2185,7 +2279,7 @@ struct App {
                     engine.set_order(playlist.files,shuffle);
                     break;
                 }
-                case 4:note=playlist.save()?"Playlist saved":"Could not save playlist";break;
+                case 4:note=save_session()?"Session saved":"Could not save session";break;
                 }
             }
         }
@@ -2202,7 +2296,7 @@ struct App {
             else if(k==XK_Home)playlist.selected=0;
             else if(k==XK_End&&!playlist.files.empty())playlist.selected=playlist.files.size()-1;
             else if(k==XK_Return||k==XK_KP_Enter)start_selected();
-            else if(k==XK_Delete){engine.stop();++loop_revision;playing_index=size_t(-1);playlist.remove_selected();}
+            else if(k==XK_Delete){engine.stop();resume.reset();++loop_revision;playing_index=size_t(-1);playlist.remove_selected();}
             else if(k==XK_a||k==XK_A)open_files();
             playlist.ensure_visible(show);
         } else {
@@ -2210,6 +2304,174 @@ struct App {
             else if(k==XK_Right){if(engine.track_duration.load()>0)start_selected(std::min(engine.track_duration.load(),engine.position()+5));}
             else if(k==XK_Left){if(engine.track_duration.load()>0)start_selected(std::max(0.,engine.position()-5));}
         }
+    }
+    static constexpr size_t max_state_bytes=16*1024*1024;
+    bool save_session(){
+        sync_playback();
+        if(!playlist.save())return false;
+        std::ostringstream data;
+        data.imbue(std::locale::classic());
+        data<<"chinamp-state 1\n";
+        data<<"audio "<<engine.output_rate()<<' '<<engine.volume.load()<<' '<<engine.eq_on.load()
+            <<' '<<engine.pitch()<<' '<<engine.speed()<<' '<<engine.vinyl()<<' '<<shuffle
+            <<' '<<int(visual_mode)<<'\n';
+        data<<"eq";
+        for(const auto& gain:engine.eq)data<<' '<<gain.load();
+        data<<'\n';
+        data<<"panels "<<show_eq<<' '<<show_list<<' '<<docked[0]<<' '<<docked[1]<<' '
+            <<playlist_below_eq<<' '<<playlist_with_eq<<'\n';
+        const auto player=rect_of(0),equalizer=rect_of(1),list=rect_of(2);
+        data<<"windows "<<player.x<<' '<<player.y<<' '<<mw<<' '<<mh<<' '
+            <<equalizer.x<<' '<<equalizer.y<<' '<<floating_eq_width<<' '<<eh<<' '
+            <<list.x<<' '<<list.y<<' '<<floating_playlist_width<<' '<<floating_playlist_height<<'\n';
+        data<<"scroll "<<playlist.top<<'\n';
+        if(!playlist.files.empty()){
+            size_t index=playlist.selected;
+            double position=0;
+            if(engine.active()&&playing_index<playlist.files.size()){
+                index=playing_index;
+                position=engine.position();
+            } else if(resume&&resume->first==index)position=resume->second;
+            if(index<playlist.files.size()){
+                data<<std::setprecision(12)<<"track "<<index<<' '<<position<<' '
+                    <<std::quoted(playlist.files[index])<<'\n';
+                if(index==playing_index)
+                    data<<"loop "<<loop_a_set<<' '<<loop_a<<' '<<loop_b_set<<' '<<loop_b<<' '
+                        <<loop_enabled<<'\n';
+            }
+        }
+        std::string serialized=data.str();
+        for(const auto& path:playlist.files){
+            if(!played_files.count(path))continue;
+            std::ostringstream entry;
+            entry<<"played "<<std::quoted(path)<<'\n';
+            const auto row=entry.str();
+            if(row.size()>max_state_bytes-serialized.size())break;
+            serialized+=row;
+        }
+        const std::string directory=home_cfg();
+        const TemporaryFile output(directory+"/.state-XXXXXX");
+        return output.get()>=0&&write_all(output.get(),serialized)&&fsync(output.get())==0&&
+            rename(output.name().c_str(),(directory+"/state.conf").c_str())==0;
+    }
+    void restore_session(){
+        const LocalMedia file(home_cfg()+"/state.conf");
+        struct stat info{};
+        if(file.get()<0||fstat(file.get(),&info)!=0||info.st_size<=0||uintmax_t(info.st_size)>max_state_bytes)return;
+        std::ifstream stream("/proc/self/fd/"+std::to_string(file.get()),std::ios::binary);
+        std::string bytes(size_t(info.st_size),'\0');
+        stream.read(bytes.data(),std::streamsize(bytes.size()));
+        bytes.resize(size_t(stream.gcount()));
+        std::istringstream rows(bytes);
+        std::string line;
+        if(!std::getline(rows,line)||line!="chinamp-state 1")return;
+        bool attach_eq=false,attach_list=false,have_geometry=false,have_track=false;
+        while(std::getline(rows,line)){
+            std::istringstream fields(line);
+            fields.imbue(std::locale::classic());
+            std::string key;
+            fields>>key;
+            if(key=="audio"){
+                int rate,volume,pitch,speed,visual;
+                bool eq,vinyl,random;
+                if(fields>>rate>>volume>>eq>>pitch>>speed>>vinyl>>random>>visual){
+                    engine.set_output_rate(rate);
+                    engine.volume.store(std::clamp(volume,0,100));
+                    engine.eq_on.store(eq);
+                    engine.set_pitch(pitch);
+                    engine.set_speed(speed);
+                    engine.set_vinyl(vinyl);
+                    shuffle=random;
+                    visual_mode=VisualMode(std::clamp(visual,0,int(VIS_PHASE)));
+                }
+            } else if(key=="eq"){
+                for(auto& gain:engine.eq){
+                    int value;
+                    if(!(fields>>value))break;
+                    gain.store(std::clamp(value,-12,12));
+                }
+            } else if(key=="panels"){
+                bool equalizer,list,eq_docked,list_docked,below,with_eq;
+                if(fields>>equalizer>>list>>eq_docked>>list_docked>>below>>with_eq){
+                    show_eq=equalizer;
+                    show_list=list;
+                    attach_eq=eq_docked;
+                    attach_list=list_docked;
+                    playlist_below_eq=list_docked&&below;
+                    playlist_with_eq=playlist_below_eq&&with_eq;
+                }
+            } else if(key=="windows"){
+                Rect player{},equalizer{},list{};
+                const auto read_rect=[&](Rect& rect){
+                    return bool(fields>>rect.x>>rect.y>>rect.w>>rect.h);
+                };
+                if(read_rect(player)&&read_rect(equalizer)&&read_rect(list)){
+                    const int max_x=std::max(0,DisplayWidth(d,screen)-80);
+                    const int max_y=std::max(0,DisplayHeight(d,screen)-48);
+                    mx=std::clamp(player.x,0,max_x);my=std::clamp(player.y,0,max_y);
+                    mw=std::clamp(player.w,480,4096);mh=std::clamp(player.h,185,2160);
+                    ex=std::clamp(equalizer.x,0,max_x);ey=std::clamp(equalizer.y,0,max_y);
+                    ew=floating_eq_width=std::clamp(equalizer.w,480,4096);
+                    eh=std::clamp(equalizer.h,190,2160);
+                    lx=std::clamp(list.x,0,max_x);ly=std::clamp(list.y,0,max_y);
+                    lw=floating_playlist_width=std::clamp(list.w,400,4096);
+                    lh=floating_playlist_height=std::clamp(list.h,185,2160);
+                    have_geometry=true;
+                }
+            } else if(key=="scroll"){
+                size_t top;
+                if(fields>>top)playlist.top=std::min(top,playlist.files.size());
+            } else if(key=="played"){
+                std::string path;
+                if(played_files.size()<Playlist::max_tracks&&fields>>std::quoted(path)&&
+                   valid_input_path(path))played_files.insert(std::move(path));
+            } else if(key=="track"){
+                size_t index;
+                double position;
+                std::string path;
+                if(!(fields>>index>>position>>std::quoted(path))||!valid_input_path(path)||
+                   !std::isfinite(position)||position<0||position>3155760000.)continue;
+                if(index>=playlist.files.size()||playlist.files[index]!=path)
+                    index=size_t(std::find(playlist.files.begin(),playlist.files.end(),path)-playlist.files.begin());
+                if(index>=playlist.files.size())continue;
+                playlist.selected=playing_index=index;
+                have_track=true;
+                if(position>0){
+                    resume=std::make_pair(index,position);
+                    note="Press Play to resume";
+                }
+            } else if(key=="loop"&&have_track){
+                bool a_set,b_set,enabled;
+                double a,b;
+                if(fields>>a_set>>a>>b_set>>b>>enabled&&std::isfinite(a)&&std::isfinite(b)&&
+                   a>=0&&b>=0&&a<=3155760000.&&b<=3155760000.){
+                    loop_a=a;loop_b=b;
+                    loop_a_set=a_set;
+                    loop_b_set=a_set&&b_set&&b>a;
+                    loop_enabled=loop_b_set&&enabled;
+                }
+            }
+        }
+        if(have_geometry){
+            XMoveWindow(d,main,mx,my);
+            XMoveResizeWindow(d,floating_panels[0],ex,ey,ew,eh);
+            XMoveResizeWindow(d,floating_panels[1],lx,ly,lw,lh);
+            observed_eq_height=eh;
+        }
+        set_docked(0,attach_eq,false);
+        set_docked(1,attach_list,false);
+        layout_panels(true);
+        if(have_geometry){
+            for(Window window:{main,floating_panels[0],floating_panels[1]}){
+                XSizeHints hints{};
+                long supplied=0;
+                if(XGetWMNormalHints(d,window,&hints,&supplied)){
+                    hints.flags|=USPosition;
+                    XSetWMNormalHints(d,window,&hints);
+                }
+            }
+        }
+        playlist.ensure_visible(visible());
     }
     void loop() {
         using Clock=std::chrono::steady_clock;
@@ -2305,7 +2567,7 @@ struct App {
         closing.store(true);
         if(file_picker.valid())file_picker.wait();
         if(loop_search.valid())loop_search.wait();
-        if(!playlist.save())std::cerr<<"Could not save playlist\n";
+        if(!save_session())std::cerr<<"Could not save session\n";
         engine.stop();
         if(export_worker.joinable())export_worker.join();
         if(font_set)XFreeFontSet(d,font_set);
@@ -2325,7 +2587,7 @@ static int self_test() {
     if(pl.files.size()!=119999||pl.selected!=119998)return 11;
     Biquad eq;eq.set(1000,0);
     for(int i=0;i<5000;i++) {
-        float x=float(std::sin(2*PI*997*i/RATE)*0.3);
+        float x=float(std::sin(2*PI*997*i/STANDARD_RATE)*0.3);
         if(std::abs(eq.process(x)-x)>0.0001)return 12;
     }
     if(drop_path("file:///tmp/hello%20world.flac")!=
@@ -2359,6 +2621,11 @@ static int self_test() {
     const char* second=std::getenv("CHINAMP_GAPLESS_SECOND");
     if(first&&second){
         Engine test;
+        const char* rate_value=std::getenv("CHINAMP_TEST_RATE");
+        const int rate=rate_value&&std::string(rate_value)=="192000"?HIGH_RATE:STANDARD_RATE;
+        test.set_output_rate(rate);
+        if(!test.backend_ready()||!test.test_output())return 26;
+        test.stopping.store(false);
         test.volume.store(100);
         const char* damaged=std::getenv("CHINAMP_GAPLESS_DAMAGED");
         test.set_order(damaged?std::vector<std::string>{first,damaged,second}:
@@ -2369,13 +2636,13 @@ static int self_test() {
         do {
             {
                 std::lock_guard<std::mutex> guard(test.pcm_lock);
-                ready=test.stored>=Engine::PREROLL;
+                ready=test.stored>=size_t(rate);
             }
             if(!ready)std::this_thread::sleep_for(5ms);
         } while(!ready&&std::chrono::steady_clock::now()<deadline);
         if(!ready){std::cerr<<"Gapless test did not receive PCM\n";return 18;}
-        constexpr size_t frames_a=10001,frames_b=16003,period=frames_a+frames_b;
-        std::array<float,1024> samples{};
+        const size_t frames_a=size_t(rate)/4+1,frames_b=size_t(rate)/3+3,period=frames_a+frames_b;
+        std::vector<float> samples(size_t(rate/STANDARD_RATE)*1024);
         auto next=std::chrono::steady_clock::now();
         for(size_t start=0;start<2*period;start+=samples.size()/2){
             test.render(samples.data(),samples.size());
@@ -2386,10 +2653,10 @@ static int self_test() {
                     return 19;
                 }
             }
-            next+=std::chrono::microseconds(512*1000000/RATE);
+            next+=std::chrono::microseconds(int(samples.size()/2)*1000000LL/rate);
             std::this_thread::sleep_until(next);
         }
-        std::cout<<"PASS: sample-exact stereo PCM through four track boundaries\n";
+        std::cout<<"PASS: sample-exact stereo PCM through four track boundaries at "<<rate<<" Hz\n";
     }
     const char* fixture=std::getenv("CHINAMP_LOOP_TEST_FILE");
     if(fixture){
@@ -2425,10 +2692,14 @@ int main(int argc,char** argv) {
     if(!app.engine.backend_ready()){
         std::cerr<<"SDL2 audio unavailable; install libsdl2-2.0-0.\n";return 3;
     }
+    app.restore_session();
     if(argc>1) {
+        app.resume.reset();
+        app.playing_index=size_t(-1);
         app.playlist.files.clear();
+        app.playlist.selected=app.playlist.top=0;
         for(int i=1;i<argc;i++)app.playlist.add_file(argv[i]);
-        if(!app.playlist.files.empty())app.start_selected();
+        if(!app.playlist.files.empty())app.start_selected(0);
     }
     app.show_windows();
     app.loop();return 0;
