@@ -249,6 +249,112 @@ static std::string capture(const std::vector<std::string>& cmd,int input=-1,
     const bool ok=finish_child(child,complete?deadline:Clock::now(),cancel);
     return complete&&ok?result:std::string{};
 }
+// Read a second, source-channel PCM stream only when the scopes are visible.
+class ScopeStream {
+    static constexpr int max_audio_channels=64;
+    int pipe_fd=-1,channels=0,visible_channels=0;
+    pid_t child=-1;
+    size_t frames=0,carry=0;
+    double start_position=0.;
+    Clock::time_point last_data{};
+    std::array<unsigned char,32768+max_audio_channels*sizeof(float)> bytes{};
+public:
+    static constexpr size_t points=128;
+    std::array<std::array<float,points>,max_scope_channels> samples{};
+    bool failed=false,finished=false;
+    ~ScopeStream(){stop();}
+    void stop() {
+        if(pipe_fd>=0)close(pipe_fd);
+        if(child>=0)finish_child(child,Clock::now(),nullptr);
+        pipe_fd=-1;
+        child=-1;
+        frames=carry=0;
+        samples={};
+        failed=finished=false;
+    }
+    void start(const std::string& file,int total,double position) {
+        stop();
+        const bool tracker=module_file(file);
+        const LocalMedia input(file);
+        if(input.get()<0||total<=0||
+           total>(tracker?max_tracker_channels:max_audio_channels)||
+           !std::isfinite(position)||position<0){
+            failed=true;
+            return;
+        }
+        int fds[2];
+        if(pipe2(fds,O_CLOEXEC)!=0){failed=true;return;}
+        if(fcntl(fds[0],F_SETFL,O_NONBLOCK)<0){
+            close(fds[0]);close(fds[1]);failed=true;return;
+        }
+        std::ostringstream time;
+        time.imbue(std::locale::classic());
+        time<<std::fixed<<std::setprecision(6)<<position;
+        visible_channels=std::min(total,max_scope_channels);
+        std::vector<std::string> command;
+        if(tracker){
+            command={"/proc/self/exe","--module-scopes",std::to_string(visible_channels),time.str()};
+        } else {
+            command={"ffmpeg","-hide_banner","-loglevel","error","-nostdin","-ss",time.str()};
+            append_media_input(command,file);
+            command.insert(command.end(),{"-map","0:a:0","-vn","-sn","-dn","-ar",
+                std::to_string(scope_sample_rate),"-f","f32le","-acodec","pcm_f32le","pipe:1"});
+        }
+        child=spawn(command,input.get(),fds[1]);
+        close(fds[1]);
+        if(child<0){close(fds[0]);failed=true;return;}
+        channels=tracker?visible_channels:total;
+        start_position=position;
+        pipe_fd=fds[0];
+        last_data=Clock::now();
+    }
+    bool started() const{return child>=0||failed||finished;}
+    size_t write_position() const{return frames%points;}
+    bool has_samples() const{return frames>0;}
+    void advance(double position,bool paused=false) {
+        if(pipe_fd<0||!std::isfinite(position))return;
+        if(paused){last_data=Clock::now();return;}
+        const auto target=std::max(points,size_t(std::clamp(position-start_position,0.,1.e8)*scope_sample_rate));
+        if(frames>=target)return;
+        const size_t stride=size_t(channels)*sizeof(float);
+        size_t budget=4*32768;
+        while(frames<target&&budget>0){
+            const size_t wanted=std::min({size_t(32768),budget,(target-frames)*stride-carry});
+            const ssize_t got=read(pipe_fd,bytes.data()+carry,wanted);
+            if(got==0||(got<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR)){
+                close(pipe_fd);
+                pipe_fd=-1;
+                finish_child(child,Clock::now(),nullptr);
+                child=-1;
+                // A finished stream remains latched until the next track or reopening the window.
+                finished=true;
+                if(!frames)failed=true;
+                return;
+            }
+            if(got<0)break;
+            last_data=Clock::now();
+            budget-=size_t(got);
+            const size_t have=carry+size_t(got),count=have/stride;
+            for(size_t i=count>points?count-points:0;i<count;++i){
+                const size_t dst=(frames+i)%points;
+                for(int ch=0;ch<visible_channels;++ch){
+                    float pcm;
+                    const size_t offset=i*stride+size_t(ch)*sizeof(pcm);
+                    std::memcpy(&pcm,bytes.data()+offset,sizeof pcm);
+                    samples[size_t(ch)][dst]=std::isfinite(pcm)?std::clamp(pcm,-1.f,1.f):0.f;
+                }
+            }
+            frames+=count;
+            carry=have%stride;
+            if(carry)std::memmove(bytes.data(),bytes.data()+count*stride,carry);
+        }
+        if(Clock::now()-last_data>5s){
+            stop();
+            failed=true;
+        }
+    }
+};
+
 // Inexpensive loop-end suggestion: compare short waveform segments at A
 // and potential B boundaries. This is similarity search, NOT a BPM detector.
 static double find_matching_loop_end(const std::string& path,double start,double duration,
@@ -359,7 +465,7 @@ static std::string normalize_info(const std::string& raw){
 struct AudioMetadata {
     std::string caption="Audio unknown";
     std::string text;
-    int samplerate=0,bitdepth=0;
+    int samplerate=0,bitdepth=0,channels=0;
     double duration=0;
 };
 
@@ -401,8 +507,9 @@ static std::optional<AudioMetadata> read_metadata(const std::string& path,int in
         std::istringstream response(capture({"/proc/self/exe","--module-info"},input,5s,cancel));
         response.imbue(std::locale::classic());
         TrackerInfo module;
-        if(response>>module.duration>>std::quoted(module.format)>>std::quoted(module.text)){
+        if(response>>module.duration>>module.channels>>std::quoted(module.format)>>std::quoted(module.text)){
             if(std::isfinite(module.duration)&&module.duration>0)info.duration=module.duration;
+            info.channels=std::clamp(module.channels,0,max_tracker_channels);
             info.caption=std::move(module.format);
             info.text=normalize_info(module.text);
             return info;
@@ -410,7 +517,7 @@ static std::optional<AudioMetadata> read_metadata(const std::string& path,int in
         if(cancelled(cancel))return std::nullopt;
     }
 
-    const std::string entries="stream=codec_name,sample_rate,bits_per_raw_sample,bits_per_sample:"
+    const std::string entries="stream=codec_name,channels,sample_rate,bits_per_raw_sample,bits_per_sample:"
         "format=duration:format_tags="+std::string(probe_tags)+":stream_tags="+probe_tags;
     std::vector<std::string> command={"ffprobe","-v","error","-select_streams","a:0",
         "-show_entries",entries,"-of","compact=p=0:nk=0:escape=c"};
@@ -425,6 +532,7 @@ static std::optional<AudioMetadata> read_metadata(const std::string& path,int in
                 if(std::isfinite(seconds))info.duration=std::max(0.,seconds);
             }
             if(key=="codec_name")codec=value;
+            if(key=="channels"&&!tracker)info.channels=std::clamp(std::stoi(value),0,64);
             if(key=="sample_rate")info.samplerate=std::stoi(value);
             if(key=="bits_per_raw_sample"&&value!="N/A")bits=std::stoi(value);
             if(key=="bits_per_sample"&&value!="N/A"&&bits==0)bits=std::stoi(value);
@@ -624,6 +732,8 @@ class Engine {
     bool primed=false,loop_segment=false;
     uint64_t loop_track_start=0,displayed_start=0;
     bool displayed_track=false;
+    uint64_t last_gap_boundary=0;
+    size_t gap_remaining=0;
     std::deque<PlayingTrack> boundaries;
     std::mutex order_lock;
     std::vector<std::string> order;
@@ -649,7 +759,7 @@ class Engine {
 public:
     std::array<std::atomic<int>,11> eq;
     std::atomic<int> volume{85};
-    std::atomic<bool> eq_on{true};
+    std::atomic<bool> eq_on{true}, playlist_gap{false};
     std::atomic<double> start_offset{0}, track_duration{0};
     Engine(){for(auto& x:eq)x.store(0);old_levels.fill(999);}
     ~Engine(){stop();}
@@ -754,7 +864,8 @@ public:
             read_at=write_at=stored=0;
             boundaries.clear();
             primed=loop_segment=displayed_track=false;
-            displayed_start=loop_track_start=0;
+            displayed_start=loop_track_start=last_gap_boundary=0;
+            gap_remaining=0;
         }
         {std::lock_guard<std::mutex> g(recent_lock);recent.fill(0);
             recent_left.fill(0);recent_right.fill(0);cursor=0;}
@@ -831,10 +942,50 @@ private:
                     }
                 }
             }
-            n=available;
-            for(size_t i=0;i<n;i++){out[i]=pcm[read_at];read_at=(read_at+1)%pcm.size();}
-            stored-=n;
-            frames.fetch_add(n/2);
+            const size_t ready=available;
+            const bool gaps=playlist_gap.load()&&!loop_segment;
+            if(!gaps)gap_remaining=0;
+            else {
+                // Keep the gap on the output clock. The source position and
+                // track boundary advance only as actual source PCM is heard.
+                const uint64_t start=frames.load();
+                auto next=std::lower_bound(boundaries.begin(),boundaries.end(),start,
+                    [](const PlayingTrack& track,uint64_t frame){return track.first_frame<frame;});
+                while(n+1<float_count){
+                    const uint64_t position=start+(ready-available)/2;
+                    if(next!=boundaries.end()&&next->first_frame==position){
+                        if(position>last_gap_boundary){
+                            last_gap_boundary=position;
+                            gap_remaining=size_t(sample_rate)/2;
+                        }
+                        ++next;
+                    }
+                    if(gap_remaining){
+                        const size_t count=std::min(gap_remaining,(float_count-n)/2);
+                        // Incoming PCM is finite. Mark intentional silence so
+                        // it can bypass EQ and stay silent at the output.
+                        std::fill_n(out+n,count*2,std::numeric_limits<float>::quiet_NaN());
+                        n+=count*2;
+                        gap_remaining-=count;
+                    } else {
+                        size_t count=std::min(available,(float_count-n)&~size_t(1));
+                        if(next!=boundaries.end())count=std::min(count,size_t(next->first_frame-position)*2);
+                        if(!count)break;
+                        for(size_t i=0;i<count;++i){
+                            out[n++]=pcm[read_at];
+                            read_at=(read_at+1)%pcm.size();
+                        }
+                        available-=count;
+                    }
+                }
+            }
+            const size_t consumed=gaps?ready-available:ready;
+            if(!gaps){
+                for(size_t i=0;i<consumed;++i){out[i]=pcm[read_at];read_at=(read_at+1)%pcm.size();}
+                n=consumed;
+            }
+            stored-=consumed;
+            frames.fetch_add(consumed/2);
             drained=at_loop_boundary||(stored==0&&decoder_done.load());
         }
         bool enabled=eq_on.load();
@@ -853,10 +1004,12 @@ private:
         float max_l=0.f,max_r=0.f;
         for(size_t i=0;i<got;i++){
             float l=out[i*2],r=out[i*2+1];
+            const bool silence=std::isnan(l);
+            if(silence)l=r=0.f;
             for(int k=0;k<10;k++){l=left[k].process(l);r=right[k].process(r);}
             // Preamp and volume after filters; clamp prevents clipping.
-            l=float(std::clamp(double(l)*gain,-1.0,1.0));
-            r=float(std::clamp(double(r)*gain,-1.0,1.0));
+            l=silence?0.f:float(std::clamp(double(l)*gain,-1.0,1.0));
+            r=silence?0.f:float(std::clamp(double(r)*gain,-1.0,1.0));
             out[i*2]=l;out[i*2+1]=r;
             max_l=std::max(max_l,std::abs(l));max_r=std::max(max_r,std::abs(r));
             if(i%visual_step==0&&visual_count<visual.size()){
@@ -1033,11 +1186,34 @@ struct Theme {
     unsigned long bg,frame,head,button,hover,txt,dim,green,blue,yellow,bar;
     unsigned long edge,shadow,metal,glass,cyan,bright,slot,low,accent,red,amber;
 };
+struct ScopeGrid {
+    int rows,columns;
+    int scopes_in_row(int count,int row) const {
+        return count/rows+(row<count%rows?1:0);
+    }
+};
+
+static ScopeGrid choose_scope_grid(int channels) {
+    const int count=std::clamp(channels,0,max_scope_channels);
+    switch(count){
+    case 6:return {3,2};
+    case 8:return {2,4};
+    case 16:return {2,8};
+    case 24:return {4,8};
+    case 32:return {8,4};
+    default:break;
+    }
+    if(count<=4)return {1,std::max(1,count)};
+    const int target_columns=std::min(8,int(std::lround(std::sqrt(2.*count))));
+    const int rows=(count+target_columns-1)/target_columns;
+    return {rows,(count+rows-1)/rows};
+}
+
 struct App {
-    enum VisualMode { VIS_SCOPE=0, VIS_SPECTRUM=1, VIS_SPECTROGRAM=2, VIS_VU=3, VIS_PHASE=4, VIS_INFO=5 };
+    enum VisualMode { VIS_SCOPE=0, VIS_SPECTRUM=1, VIS_SPECTROGRAM=2, VIS_VU=3, VIS_PHASE=4, VIS_INFO=5, VIS_CHANNELS=6 };
     Display* d=nullptr;
     int screen=0;
-    Window main=0,eq_win=0,list_win=0,focused=0;
+    Window main=0,eq_win=0,list_win=0,scopes_win=0,focused=0;
     std::array<Window,2> floating_panels{},embedded_panels{};
     Window keyboard_panel=0;
     std::array<bool,2> docked{},floating_ready{};
@@ -1077,6 +1253,11 @@ struct App {
     std::optional<std::pair<size_t,double>> resume;
     std::unordered_set<std::string> played_files;
     VisualMode visual_mode=VIS_SPECTRUM;
+    ScopeStream scope_stream;
+    std::string scope_file;
+    ScopeGrid scope_grid{1,1};
+    int scope_width=620,scope_height=142,scope_row_height=78,scope_min_width=540;
+    bool scopes_mapped=false;
     std::string info_text;
     std::vector<std::string> info_lines;
     int info_width=0;
@@ -1087,8 +1268,8 @@ struct App {
     std::chrono::steady_clock::time_point last_spectrogram_tick{};
     std::array<float,2> vu_level{0.f,0.f},vu_peak{0.f,0.f};
     std::array<unsigned,2> vu_hold{{0,0}};
-    std::array<Pixmap,3> buffers{};
-    std::array<int,3> bufw{},bufh{};
+    std::array<Pixmap,4> buffers{};
+    std::array<int,4> bufw{},bufh{};
     bool drop_hover=false;
     Atom xdnd_aware=0,xdnd_enter=0,xdnd_position=0,xdnd_status=0,xdnd_drop=0;
     Atom xdnd_leave=0,xdnd_finished=0,xdnd_selection=0,xdnd_action_copy=0;
@@ -1133,6 +1314,9 @@ struct App {
         main=XCreateSimpleWindow(d,root,mx,my,mw,mh,1,t.frame,t.bg);
         eq_win=XCreateSimpleWindow(d,root,ex,ey,ew,eh,1,t.frame,t.bg);
         list_win=XCreateSimpleWindow(d,root,lx,ly,lw,lh,1,t.frame,t.bg);
+        scopes_win=XCreateSimpleWindow(d,root,mx+40,my+60,scope_width,scope_height,1,t.frame,t.bg);
+        XStoreName(d,scopes_win,"chinAMP - Channel scopes");
+        constrain_scope_window();
         floating_panels={eq_win,list_win};
         embedded_panels={
             XCreateSimpleWindow(d,main,0,mh,ew,eh,0,t.frame,t.bg),
@@ -1147,7 +1331,7 @@ struct App {
         XStoreName(d,eq_win,"chinAMP - Equalizer");
         XStoreName(d,list_win,"chinAMP - Playlist");
         wm_delete=XInternAtom(d,"WM_DELETE_WINDOW",False);
-        for(Window w:{main,eq_win,list_win}) {
+        for(Window w:{main,eq_win,list_win,scopes_win}) {
             XSetWMProtocols(d,w,&wm_delete,1);
             XSelectInput(d,w,ExposureMask|ButtonPressMask|ButtonReleaseMask|
                          PointerMotionMask|KeyPressMask|StructureNotifyMask|
@@ -1159,7 +1343,7 @@ struct App {
         hints.min_width=400;hints.min_height=185;XSetWMNormalHints(d,list_win,&hints);
         // ICCCM client leader + shared window group for KWin taskbar grouping.
         Atom leader=XInternAtom(d,"WM_CLIENT_LEADER",False);
-        for(Window w:{main,eq_win,list_win}){
+        for(Window w:{main,eq_win,list_win,scopes_win}){
             XChangeProperty(d,w,leader,XA_WINDOW,32,PropModeReplace,
                             reinterpret_cast<const unsigned char*>(&main),1);
             XClassHint class_hint{};
@@ -1182,7 +1366,7 @@ struct App {
             else if(std::abs(y-waveform[x])<=1)pixel=0xffccabffUL;
             wmicon[size_t(2+y*32+x)]=pixel;
         }
-        for(Window w:{main,eq_win,list_win})
+        for(Window w:{main,eq_win,list_win,scopes_win})
             XChangeProperty(d,w,icon_atom,XA_CARDINAL,32,PropModeReplace,
                             reinterpret_cast<const unsigned char*>(wmicon.data()),
                             static_cast<int>(wmicon.size()));
@@ -1210,6 +1394,7 @@ struct App {
         XMapWindow(d,main);
         if(show_eq)XMapWindow(d,eq_win);
         if(show_list)XMapWindow(d,list_win);
+        if(visual_mode==VIS_CHANNELS)XMapWindow(d,scopes_win);
         XFlush(d);
     }
     void fill(Window w,int x,int y,int width,int height,unsigned long c) {
@@ -1258,8 +1443,17 @@ struct App {
         XSetClipMask(d,gc,None);
     }
     void set_visual_mode(VisualMode mode) {
+        if(visual_mode==VIS_CHANNELS&&mode!=VIS_CHANNELS){
+            XUnmapWindow(d,scopes_win);
+            scope_stream.stop();
+        } else if(visual_mode!=VIS_CHANNELS&&mode==VIS_CHANNELS&&frame_extents_atom){
+            XMapRaised(d,scopes_win);
+        }
         visual_mode=mode;
         if(mode==VIS_INFO)info_scroll_since=Clock::now();
+    }
+    int scope_count() const {
+        return engine.active()?std::min(current_meta.channels,max_scope_channels):0;
     }
     void draw_info(Window w,int x,int y,int width,int height) {
         if(width<=0||height<=0)return;
@@ -1886,14 +2080,17 @@ struct App {
         int viz_w=std::max(180,mw-272-meter_w);
         inset(w,viz_left,viz_top,viz_w,viz_h);
         if(visual_mode==VIS_INFO)draw_info(w,viz_left+8,viz_top+20,viz_w-16,viz_h-23);
+        else if(visual_mode==VIS_CHANNELS)
+            text(w,viz_left+8,viz_top+42,"Press C to close",t.txt,viz_w-16);
         else draw_audio_visualizer(w,viz_left,viz_top,viz_w,viz_h);
 
         const char* vis_name = visual_mode==VIS_SCOPE ? "Scope" :
                                visual_mode==VIS_SPECTROGRAM ? "Spectrogram" :
                                visual_mode==VIS_VU ? "VU" :
                                visual_mode==VIS_PHASE ? "Stereo phase" :
-                               visual_mode==VIS_INFO ? "Info" : "Spectrum";
-        text(w,viz_left+8,viz_top+16,vis_name,t.dim,120);
+                               visual_mode==VIS_INFO ? "Info" :
+                               visual_mode==VIS_CHANNELS ? "Channel scopes" : "Spectrum";
+        text(w,viz_left+8,viz_top+16,vis_name,t.dim,viz_w-16);
 
         const int rx=viz_left+viz_w+13;
         const int vu_x=mw-meter_w-13;
@@ -2065,12 +2262,14 @@ struct App {
         }
         const int gap=5,bw=(lw-24-4*gap)/5;
         int x_loop=12;
+        const bool gap_enabled=engine.playlist_gap.load();
+        button(w,lw-139,lh-118,127,23,gap_enabled?"Gap 0.5 s":"Gap off",gap_enabled);
         if(drop_hover){
-            text(w,15,lh-99,"Release to add tracks",t.yellow,lw-30);
+            text(w,15,lh-99,"Release to add tracks",t.yellow,lw-164);
         } else if(loop_a_set||loop_b_set){
             const std::string markers="A "+(loop_a_set?stamp(loop_a):"—")+
                 "   B "+(loop_b_set?stamp(loop_b):"—")+(loop_enabled?"   Loop on":"");
-            scroll_text(w,15,lh-99,markers,t.dim,lw-30);
+            scroll_text(w,15,lh-99,markers,t.dim,lw-164);
         }
         const std::array<std::string,5> loop_buttons={"Set A","Set B","Loop","Find B","WAV"};
         for(size_t i=0;i<loop_buttons.size();i++){
@@ -2086,6 +2285,82 @@ struct App {
         scroll_text(w,15,lh-10,std::to_string(playlist.files.size())+" tracks  |  "+note,
              t.dim,lw-30);
     }
+    static constexpr int scope_controls_height=64;
+    void constrain_scope_window() {
+        XSizeHints limits{};
+        limits.flags=PMinSize|PMaxSize;
+        limits.min_width=scope_min_width;
+        limits.max_width=1800;
+        limits.min_height=limits.max_height=scope_height;
+        XSetWMNormalHints(d,scopes_win,&limits);
+    }
+    void draw_channel_scopes(Window w,int count) {
+        fill(w,0,0,scope_width,scope_height,t.bg);
+        header(w,scope_width,"chinAMP  /  Channel scopes");
+        if(!count){
+            const auto label=engine.active()?"Waiting for channels":"Play a track to see its channels";
+            text(w,16,65,label,t.txt,scope_width-32);
+            return;
+        }
+        const int cell_width=(scope_width-16)/scope_grid.columns;
+        const auto next=scope_stream.write_position();
+        const bool stereo=current_meta.channels==2&&!module_file(scope_file);
+        int ch=0;
+        for(int row=0;row<scope_grid.rows;++row){
+            const int cells=scope_grid.scopes_in_row(count,row);
+            const int left=8+(scope_grid.columns-cells)*cell_width/2;
+            const int y=33+row*scope_row_height;
+            for(int col=0;col<cells;++col,++ch){
+                const int x=left+col*cell_width;
+                inset(w,x,y,cell_width-6,scope_row_height-6);
+                const auto number=std::to_string(ch+1);
+                std::string label=stereo?(ch?"Right":"Left"):"Channel "+number;
+                if(!stereo&&text_width(label)>cell_width-20)label="Ch "+number;
+                text(w,x+7,y+16,label,t.txt,cell_width-20);
+                const int half=std::min(21,(scope_row_height-32)/2);
+                const int mid=y+(scope_row_height+12)/2;
+                const int width=cell_width-20;
+                line(w,x+7,mid,x+7+width,mid,t.frame);
+                std::array<XPoint,ScopeStream::points> wave{};
+                const auto& values=scope_stream.samples[size_t(ch)];
+                for(size_t i=0;i<wave.size();++i){
+                    const auto v=values[(next+i)%values.size()];
+                    wave[i]={short(x+7+int(i)*width/int(wave.size()-1)),short(mid-std::lround(v*half))};
+                }
+                XSetForeground(d,gc,t.cyan);
+                XDrawLines(d,w,gc,wave.data(),int(wave.size()),CoordModeOrigin);
+            }
+        }
+        std::string label=std::to_string(count)+" channels";
+        if(scope_stream.failed)label="Scopes unavailable";
+        else if(count<current_meta.channels)
+            label="Showing "+std::to_string(count)+" of "+std::to_string(current_meta.channels)+" channels";
+        text(w,12,scope_height-12,label,t.txt,scope_width-24);
+    }
+    void update_channel_scopes() {
+        const int count=scope_count();
+        scope_grid=choose_scope_grid(count);
+        const int available_height=DisplayHeight(d,screen)-scope_controls_height-64;
+        scope_row_height=std::clamp(available_height/scope_grid.rows,46,78);
+        const int height=scope_grid.rows*scope_row_height+scope_controls_height;
+        const int min_width=std::min(std::max(540,scope_grid.columns*118+16),
+                                     std::max(360,DisplayWidth(d,screen)-64));
+        if(height!=scope_height||min_width!=scope_min_width){
+            scope_height=height;
+            scope_min_width=min_width;
+            scope_width=std::max(scope_width,scope_min_width);
+            constrain_scope_window();
+            XResizeWindow(d,scopes_win,unsigned(scope_width),unsigned(scope_height));
+        }
+        if(!count||scope_file.empty()){
+            if(scope_stream.started())scope_stream.stop();
+            return;
+        }
+        const auto position=engine.position();
+        if(!scope_stream.started())
+            scope_stream.start(scope_file,current_meta.channels,position);
+        scope_stream.advance(position,engine.is_paused());
+    }
     void draw_surface(int idx,Window window,int width,int height) {
         if(width<1||height<1)return;
         if(!buffers[idx]||bufw[idx]!=width||bufh[idx]!=height){
@@ -2096,7 +2371,8 @@ struct App {
         }
         if(idx==0)draw_main(buffers[idx]);
         else if(idx==1)draw_eq(buffers[idx]);
-        else draw_list(buffers[idx]);
+        else if(idx==2)draw_list(buffers[idx]);
+        else draw_channel_scopes(buffers[idx],scope_count());
         const Window active_focus=(focused==main||focused==playlist_parent)&&keyboard_panel?
             keyboard_panel:focused;
         outline(buffers[idx],0,0,width,height,active_focus==window?t.accent:t.frame);
@@ -2106,6 +2382,10 @@ struct App {
         draw_surface(0,main,mw,mh);
         if(show_eq)draw_surface(1,eq_win,ew,eh);
         if(show_list)draw_surface(2,list_win,lw,lh);
+        if(visual_mode==VIS_CHANNELS&&scopes_mapped){
+            update_channel_scopes();
+            draw_surface(3,scopes_win,scope_width,scope_height);
+        }
     }
     void warn_output(std::string message){
         output_warning=std::move(message);
@@ -2198,6 +2478,8 @@ struct App {
         }
         playing_index=index;
         current_meta=track->metadata;
+        scope_file=track->file;
+        if(scope_stream.started())scope_stream.stop();
         info_scroll_since=Clock::now();
     }
     void skip(int direction) {
@@ -2368,6 +2650,7 @@ struct App {
             if(w==embedded_panels[0]&&x>=ew-74){set_docked(0,false);return;}
             if(w==embedded_panels[1]&&x>=lw-74){set_docked(1,false);return;}
         }
+        if(w==scopes_win)return;
         if(w==main) {
             if(button_number!=1)return;
             if(y>=3&&y<23&&x>=mw-217&&x<mw-77){
@@ -2383,7 +2666,7 @@ struct App {
                 return;
             }
             int vizw=std::max(180,mw-300);
-            if(y>=67&&y<=131&&x>=13&&x<=13+vizw){set_visual_mode(VisualMode((int(visual_mode)+1)%(int(VIS_INFO)+1)));return;}
+            if(y>=67&&y<=131&&x>=13&&x<=13+vizw){set_visual_mode(VisualMode((int(visual_mode)+1)%(int(VIS_CHANNELS)+1)));return;}
             if(y>=124&&y<142&&x>=mw-230&&x<mw-138) {
                 set_panel_visible(0,!show_eq);
                 return;
@@ -2462,6 +2745,8 @@ struct App {
                     playlist.selected=index;click_track=index;last_click=now;
                     if(dbl)start_selected();
                 }
+            } else if(y>=lh-118&&y<lh-95&&x>=lw-139&&x<lw-12){
+                engine.playlist_gap.store(!engine.playlist_gap.load());
             } else if(y>=lh-89&&y<=lh-62){
                 const int gap=5,bw=(lw-24-4*gap)/5;
                 if(x>=12){int which=(x-12)/(bw+gap);
@@ -2496,11 +2781,20 @@ struct App {
     }
     void key(Window w,XKeyEvent event) {
         KeySym k=XLookupKeysym(&event,0);
-        if(k==XK_Escape){if(event.window==main)alive=false;return;}
+        if(k==XK_Escape){
+            if(w==scopes_win)set_visual_mode(VIS_SPECTRUM);
+            else if(event.window==main)alive=false;
+            return;
+        }
+        if(k==XK_c||k==XK_C){
+            set_visual_mode(visual_mode==VIS_CHANNELS?VIS_SPECTRUM:VIS_CHANNELS);
+            return;
+        }
         if(k==XK_i||k==XK_I){
             set_visual_mode(visual_mode==VIS_INFO?VIS_SPECTRUM:VIS_INFO);
             return;
         }
+        if(w==scopes_win)return;
         if(w==list_win) {
             size_t show=visible();
             if(k==XK_Up&&playlist.selected>0)--playlist.selected;
@@ -2538,6 +2832,7 @@ struct App {
         data<<"windows "<<player.x<<' '<<player.y<<' '<<mw<<' '<<mh<<' '
             <<equalizer.x<<' '<<equalizer.y<<' '<<floating_eq_width<<' '<<eh<<' '
             <<list.x<<' '<<list.y<<' '<<floating_playlist_width<<' '<<floating_playlist_height<<'\n';
+        data<<"gap "<<engine.playlist_gap.load()<<'\n';
         data<<"scroll "<<playlist.top<<'\n';
         if(!playlist.files.empty()){
             size_t index=playlist.selected;
@@ -2596,8 +2891,11 @@ struct App {
                     engine.set_speed(speed);
                     engine.set_vinyl(vinyl);
                     shuffle=random;
-                    set_visual_mode(VisualMode(std::clamp(visual,0,int(VIS_INFO))));
+                    set_visual_mode(VisualMode(std::clamp(visual,0,int(VIS_CHANNELS))));
                 }
+            } else if(key=="gap"){
+                bool gap;
+                if(fields>>gap)engine.playlist_gap.store(gap);
             } else if(key=="eq"){
                 for(auto& gain:engine.eq){
                     int value;
@@ -2703,6 +3001,7 @@ struct App {
                         if(e.xclient.window==main)alive=false;
                         else if(e.xclient.window==eq_win)set_panel_visible(0,false);
                         else if(e.xclient.window==list_win)set_panel_visible(1,false);
+                        else if(e.xclient.window==scopes_win)set_visual_mode(VIS_SPECTRUM);
                     } else if(e.xclient.message_type==xdnd_enter ||
                               e.xclient.message_type==xdnd_position||
                               e.xclient.message_type==xdnd_drop||
@@ -2716,13 +3015,23 @@ struct App {
                     focused=e.xfocus.window;
                 else if(e.type==FocusOut&&e.xfocus.mode==NotifyNormal&&focused==e.xfocus.window)
                     focused=0;
-                else if(e.type==ConfigureNotify)configure_window(e.xconfigure);
-                else if(e.type==MapNotify)panel_mapped(e.xmap.window);
+                else if(e.type==ConfigureNotify){
+                    if(e.xconfigure.window==scopes_win)scope_width=e.xconfigure.width;
+                    else configure_window(e.xconfigure);
+                }
+                else if(e.type==MapNotify){
+                    if(e.xmap.window==scopes_win)scopes_mapped=true;
+                    else panel_mapped(e.xmap.window);
+                }
+                else if(e.type==UnmapNotify&&e.xunmap.window==scopes_win){
+                    scopes_mapped=false;
+                    scope_stream.stop();
+                }
                 else if(e.type==ButtonPress){
                     const Window clicked=e.xbutton.window;
                     const bool child=clicked==embedded_panels[0]||clicked==embedded_panels[1];
                     keyboard_panel=child?clicked:0;
-                    if(!child)raise_group(clicked);
+                    if(!child&&clicked!=scopes_win)raise_group(clicked);
                     click(e.xbutton.window,e.xbutton.x,e.xbutton.y,e.xbutton.button);
                 }
                 else if(e.type==ButtonRelease){
@@ -2782,6 +3091,7 @@ struct App {
         if(file_picker.valid())file_picker.wait();
         if(loop_search.valid())loop_search.wait();
         if(!save_session())std::cerr<<"Could not save session\n";
+        scope_stream.stop();
         engine.stop();
         if(export_worker.joinable())export_worker.join();
         if(font_set)XFreeFontSet(d,font_set);
@@ -2789,10 +3099,31 @@ struct App {
         for(Pixmap pm:buffers)if(pm)XFreePixmap(d,pm);
         XFreeGC(d,gc);
         for(Window w:floating_panels)XDestroyWindow(d,w);
+        XDestroyWindow(d,scopes_win);
         XDestroyWindow(d,main);XCloseDisplay(d);
     }
 };
 static int self_test() {
+    struct GridFixture { int channels,rows,columns; };
+    for(const GridFixture fixture:{
+        GridFixture{1,1,1},GridFixture{4,1,4},GridFixture{5,2,3},
+        GridFixture{6,3,2},GridFixture{8,2,4},GridFixture{9,3,3},
+        GridFixture{16,2,8},GridFixture{24,4,8},GridFixture{32,8,4},
+        GridFixture{40,8,4}
+    }){
+        const auto grid=choose_scope_grid(fixture.channels);
+        if(grid.rows!=fixture.rows||grid.columns!=fixture.columns)return 33;
+    }
+    for(int count=1;count<=max_scope_channels;++count){
+        const auto grid=choose_scope_grid(count);
+        int shown=0;
+        for(int row=0;row<grid.rows;++row){
+            const int in_row=grid.scopes_in_row(count,row);
+            if(in_row<1||in_row>grid.columns||grid.scopes_in_row(count,0)-in_row>1)return 34;
+            shown+=in_row;
+        }
+        if(shown!=count)return 34;
+    }
     Playlist pl;
     pl.files.resize(120000,"/fake/song.flac");
     pl.selected=119999;pl.ensure_visible(17);
@@ -2842,6 +3173,8 @@ static int self_test() {
         if(!test.backend_ready()||!test.test_output())return 26;
         test.stopping.store(false);
         test.volume.store(100);
+        const bool gaps=std::getenv("CHINAMP_TEST_GAP")!=nullptr;
+        test.playlist_gap.store(gaps);
         const char* damaged=std::getenv("CHINAMP_GAPLESS_DAMAGED");
         test.set_order(damaged?std::vector<std::string>{first,damaged,second}:
                                std::vector<std::string>{first,second},false);
@@ -2856,13 +3189,17 @@ static int self_test() {
             if(!ready)std::this_thread::sleep_for(5ms);
         } while(!ready&&std::chrono::steady_clock::now()<deadline);
         if(!ready){std::cerr<<"Gapless test did not receive PCM\n";return 18;}
-        const size_t frames_a=size_t(rate)/4+1,frames_b=size_t(rate)/3+3,period=frames_a+frames_b;
+        const size_t frames_a=size_t(rate)/4+1,frames_b=size_t(rate)/3+3;
+        const size_t gap=gaps?size_t(rate)/2:0,period=frames_a+frames_b+gap*2;
         std::vector<float> samples(size_t(rate/STANDARD_RATE)*1024);
         auto next=std::chrono::steady_clock::now();
         for(size_t start=0;start<2*period;start+=samples.size()/2){
             test.render(samples.data(),samples.size());
             for(size_t i=0;i<samples.size()/2;++i){
-                const float expected=(start+i)%period<frames_a?.25f:-.5f;
+                const size_t offset=(start+i)%period;
+                float expected=0.f;
+                if(offset<frames_a)expected=.25f;
+                if(offset>=frames_a+gap&&offset<frames_a+gap+frames_b)expected=-.5f;
                 if(std::abs(samples[2*i]-expected)>.0001f||std::abs(samples[2*i+1]-expected)>.0001f){
                     std::cerr<<"Gapless PCM mismatch at frame "<<start+i<<"\n";
                     return 19;
@@ -2871,7 +3208,8 @@ static int self_test() {
             next+=std::chrono::microseconds(int(samples.size()/2)*1000000LL/rate);
             std::this_thread::sleep_until(next);
         }
-        std::cout<<"PASS: sample-exact stereo PCM through four track boundaries at "<<rate<<" Hz\n";
+        std::cout<<"PASS: sample-exact stereo PCM with "<<(gaps?"0.5 second pauses":"gapless track boundaries")
+                 <<" at "<<rate<<" Hz\n";
     }
     if(const char* directory=std::getenv("CHINAMP_TRACK_INFO_FIXTURES")){
         for(const char* name:{"tags.flac","tags.mp3"}){
@@ -2928,6 +3266,44 @@ static int self_test() {
             }
             std::cout<<"PASS: "<<module.name<<" decoded stereo PCM and instrument text at "<<module.rate<<" Hz\n";
         }
+        struct ScopeFixture { const char* name; int channels,active; };
+        for(const ScopeFixture fixture:{
+            ScopeFixture{"fixture.MOD",4,0},
+            ScopeFixture{"fixture.xm",8,0},
+            ScopeFixture{"sixteen.xm",16,12},
+            ScopeFixture{"thirty-two.xm",32,31},
+            ScopeFixture{"forty.xm",40,39},
+            ScopeFixture{"surround.flac",6,2}
+        }){
+            const auto path=(fs::path(directory)/fixture.name).string();
+            const LocalMedia media(path);
+            const auto metadata=read_metadata(path,media.get(),nullptr);
+            if(!metadata||metadata->channels!=fixture.channels){
+                std::cerr<<"Unexpected source channel count for "<<fixture.name<<'\n';
+                return 31;
+            }
+            ScopeStream scopes;
+            scopes.start(path,fixture.channels,0.);
+            const auto deadline=Clock::now()+4s;
+            while(!scopes.has_samples()&&!scopes.failed&&Clock::now()<deadline){
+                scopes.advance(.25);
+                std::this_thread::sleep_for(5ms);
+            }
+            if(!scopes.has_samples()||scopes.failed){
+                std::cerr<<"No scope PCM for "<<fixture.name<<'\n';
+                return 32;
+            }
+            const int displayed=std::min(fixture.channels,max_scope_channels);
+            for(int ch=0;ch<displayed;++ch){
+                const auto& waveform=scopes.samples[size_t(ch)];
+                const bool audible=std::any_of(waveform.begin(),waveform.end(),[](float v){return std::abs(v)>.003f;});
+                if(audible!=(ch==fixture.active)){
+                    std::cerr<<"Unexpected scope PCM for "<<fixture.name<<" channel "<<ch+1<<'\n';
+                    return 32;
+                }
+            }
+            std::cout<<"PASS: isolated source-channel PCM for "<<fixture.name<<'\n';
+        }
         std::cout<<"PASS: MP3 and FLAC tag text including separators, Unicode and collapsed blank lines\n";
     }
     const char* fixture=std::getenv("CHINAMP_LOOP_TEST_FILE");
@@ -2950,11 +3326,18 @@ int main(int argc,char** argv) {
         std::cerr<<"Unable to restrict chinAMP to local sockets: "<<std::strerror(errno)<<"\n";
         return 1;
     }
+    if(argc==4&&std::string(argv[1])=="--module-scopes"){
+        std::istringstream args(std::string(argv[2])+" "+argv[3]);
+        args.imbue(std::locale::classic());
+        int count;
+        double start;
+        return args>>count>>start&&render_tracker_scopes(STDIN_FILENO,count,start)?0:1;
+    }
     if(argc==2&&std::string(argv[1])=="--module-info"){
         const auto info=read_tracker_info(STDIN_FILENO);
         if(!info)return 1;
         std::cout.imbue(std::locale::classic());
-        std::cout<<std::setprecision(17)<<info->duration<<' '<<std::quoted(info->format)<<' '
+        std::cout<<std::setprecision(17)<<info->duration<<' '<<info->channels<<' '<<std::quoted(info->format)<<' '
                  <<std::quoted(info->text)<<'\n';
         return std::cout?0:1;
     }

@@ -68,6 +68,9 @@ int main(){
         std::cerr<<"Saved panel positions did not return\n";
         return 3;
     }
+    XWindowAttributes playlist_size{};
+    XGetWindowAttributes(display,playlist,&playlist_size);
+    click(display,playlist,playlist_size.width-75,playlist_size.height-107); // Enable the track gap.
     click(display,player,135,170); // Resume the saved track.
     std::this_thread::sleep_for(900ms);
     click(display,player,220,170); // Pause.

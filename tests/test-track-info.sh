@@ -28,17 +28,26 @@ module += bytes(sample % 256 for sample in wave)
 (root / 'fixture.MOD').write_bytes(module)
 
 # FastTracker II XM with one pattern, instrument and forward-looped sample.
-module = b'Extended Module: ' + field('XM fixture', 20) + b'\x1a'
-module += field('chinAMP test', 20) + pack('<HI8H', 0x104, 276, 1, 0, 4, 1, 1, 1, 6, 125)
-module += bytes(256)
-module += pack('<IBHH', 9, 0, 32, 32 * 4 * 5)
-module += bytes([49, 1, 0, 0, 0]) + bytes(32 * 4 * 5 - 5)
-instrument = pack('<I', 263) + field('XM instrument', 22) + pack('<BHI', 0, 1, 40)
-module += instrument.ljust(263, b'\0')
-module += pack('<III6B', len(wave), 0, len(wave), 64, 0, 1, 128, 0, 0)
-module += field('XM sample', 22)
-module += bytes((sample - previous) % 256 for sample, previous in zip(wave, [0] + wave))
-(root / 'fixture.xm').write_bytes(module)
+def make_xm(channels, active_channel):
+    module = b'Extended Module: ' + field('XM fixture', 20) + b'\x1a'
+    module += field('chinAMP test', 20) + pack('<HI8H', 0x104, 276, 1, 0, channels, 1, 1, 1, 6, 125)
+    module += bytes(256)
+    pattern = bytearray(32 * channels * 5)
+    pattern[active_channel * 5:active_channel * 5 + 5] = bytes([49, 1, 0, 0, 0])
+    module += pack('<IBHH', 9, 0, 32, len(pattern)) + pattern
+    instrument = pack('<I', 263) + field('XM instrument', 22) + pack('<BHI', 0, 1, 40)
+    module += instrument.ljust(263, b'\0')
+    module += pack('<III6B', len(wave), 0, len(wave), 64, 0, 1, 128, 0, 0)
+    module += field('XM sample', 22)
+    module += bytes((sample - previous) % 256 for sample, previous in zip(wave, [0] + wave))
+    return module
+
+
+(root / 'fixture.xm').write_bytes(make_xm(8, 0))
+(root / 'sixteen.xm').write_bytes(make_xm(16, 12))
+(root / 'twenty-four.xm').write_bytes(make_xm(24, 18))
+(root / 'thirty-two.xm').write_bytes(make_xm(32, 31))
+(root / 'forty.xm').write_bytes(make_xm(40, 39))
 
 # Scream Tracker 3 uses offsets measured in 16-byte paragraphs.
 module = bytearray(288)
@@ -66,6 +75,9 @@ for format in flac mp3; do
         -metadata 'title=Notes | take \ 2' -metadata 'artist=Björk' \
         -metadata comment=$'First line\r\n\r\n  \r\nLast line' "$fixtures/tags.$format"
 done
+
+ffmpeg -v error -f lavfi -i 'aevalsrc=0|0|0.25*sin(2*PI*440*t)|0|0|0:c=5.1:d=0.5' \
+    "$fixtures/surround.flac"
 
 export CHINAMP_TRACK_INFO_FIXTURES="$fixtures"
 export SDL_AUDIODRIVER=dummy

@@ -35,6 +35,7 @@ xvfb-run -a -s '-screen 0 1280x1024x24' bash -c '
 '
 grep -Fx 'audio 96000 63 1 0 0 0 1 4' "$state"
 grep -Fx 'eq -2 1 2 3 0 0 0 0 0 0 0' "$state"
+grep -Fx 'gap 1' "$state"
 grep -Fx 'panels 1 1 1 1 1 1' "$state"
 grep -Fx 'loop 1 1 1 6 0' "$state"
 grep -Fx "played \"$scratch/first.wav\"" "$state"

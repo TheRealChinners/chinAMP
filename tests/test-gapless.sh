@@ -13,7 +13,8 @@ for rate in 48000 96000 192000; do
     ffmpeg -y -hide_banner -loglevel error -f lavfi \
         -i "aevalsrc=-0.5|-0.5:s=$rate,atrim=end_sample=$((rate/3+3))" \
         -sample_fmt s32 "$tmp/second.flac"
-    CHINAMP_TEST_RATE="$rate" CHINAMP_GAPLESS_FIRST="$tmp/first.flac" \
-        CHINAMP_GAPLESS_SECOND="$tmp/second.flac" CHINAMP_GAPLESS_DAMAGED="$tmp/damaged.wav" \
-        "$CHINAMP_PLAYER_BIN" --self-test
+    export CHINAMP_TEST_RATE="$rate" CHINAMP_GAPLESS_FIRST="$tmp/first.flac"
+    export CHINAMP_GAPLESS_SECOND="$tmp/second.flac" CHINAMP_GAPLESS_DAMAGED="$tmp/damaged.wav"
+    "$CHINAMP_PLAYER_BIN" --self-test
+    CHINAMP_TEST_GAP=1 "$CHINAMP_PLAYER_BIN" --self-test
 done
