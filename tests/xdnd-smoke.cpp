@@ -38,12 +38,19 @@ static void send(Display* d,Window target,Atom type,long src,long a=0,long b=0,l
     m.xclient.data.l[3]=c;m.xclient.data.l[4]=e;
     XSendEvent(d,target,False,NoEventMask,&m);XFlush(d);
 }
+static XErrorHandler default_x_error;
+static int handle_x_error(Display* d,XErrorEvent* event) {
+    // SDL can destroy a temporary window while we walk the X11 window tree.
+    if(event->error_code==BadWindow)return 0;
+    return default_x_error(d,event);
+}
 int main(int argc,char** argv) {
     if(argc<2||argc>3)return 2;
     const std::string mode=argc==3?argv[2]:"";
     const bool docked=mode=="--docked";
     Display* d=XOpenDisplay(nullptr);
     if(!d)return 3;
+    default_x_error=XSetErrorHandler(handle_x_error);
     Window root=DefaultRootWindow(d),target=None,main=None;
     for(int i=0;i<40;i++){
         target=locate(d,root,"chinAMP - Playlist");

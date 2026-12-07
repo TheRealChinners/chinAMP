@@ -17,5 +17,6 @@ struct TrackerInfo {
 // The helper process receives a verified local module as its standard input.
 std::optional<TrackerInfo> read_tracker_info(int input);
 
-// Render the first tracker channels in isolation as interleaved float PCM.
+// Write a byte containing the number of channels with notes, then interleaved
+// float PCM from up to 'count' of those channels in their original order.
 bool render_tracker_scopes(int input,int count,double start);

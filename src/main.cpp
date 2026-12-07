@@ -253,21 +253,30 @@ static std::string capture(const std::vector<std::string>& cmd,int input=-1,
 class ScopeStream {
     static constexpr int max_audio_channels=64;
     int pipe_fd=-1,channels=0,visible_channels=0;
+    std::optional<int> tracker_note_channels;
     pid_t child=-1;
     size_t frames=0,carry=0;
     double start_position=0.;
+    bool tracker_worker=false;
     Clock::time_point last_data{};
     std::array<unsigned char,32768+max_audio_channels*sizeof(float)> bytes{};
+
+    void close_stream() {
+        if(pipe_fd>=0)close(pipe_fd);
+        // Give the tracker helper time to reap its channel renderers after EOF.
+        if(child>=0)finish_child(child,Clock::now()+(tracker_worker?60ms:0ms),nullptr);
+        pipe_fd=-1;
+        child=-1;
+    }
+    static bool would_retry(){return errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR;}
 public:
     static constexpr size_t points=128;
     std::array<std::array<float,points>,max_scope_channels> samples{};
     bool failed=false,finished=false;
     ~ScopeStream(){stop();}
     void stop() {
-        if(pipe_fd>=0)close(pipe_fd);
-        if(child>=0)finish_child(child,Clock::now(),nullptr);
-        pipe_fd=-1;
-        child=-1;
+        close_stream();
+        tracker_note_channels.reset();
         frames=carry=0;
         samples={};
         failed=finished=false;
@@ -304,6 +313,7 @@ public:
         close(fds[1]);
         if(child<0){close(fds[0]);failed=true;return;}
         channels=tracker?visible_channels:total;
+        tracker_worker=tracker;
         start_position=position;
         pipe_fd=fds[0];
         last_data=Clock::now();
@@ -311,9 +321,29 @@ public:
     bool started() const{return child>=0||failed||finished;}
     size_t write_position() const{return frames%points;}
     bool has_samples() const{return frames>0;}
+    std::optional<int> note_channels() const{return tracker_note_channels;}
     void advance(double position,bool paused=false) {
         if(pipe_fd<0||!std::isfinite(position))return;
-        if(paused){last_data=Clock::now();return;}
+        if(paused)last_data=Clock::now();
+        if(tracker_worker&&!tracker_note_channels){
+            uint8_t count=0;
+            const ssize_t got=read(pipe_fd,&count,sizeof count);
+            if(got<0&&would_retry()&&Clock::now()-last_data<=5s)return;
+            if(got!=ssize_t(sizeof count)||count>max_tracker_channels){
+                close_stream();
+                failed=true;
+                return;
+            }
+            tracker_note_channels=count;
+            visible_channels=channels=std::min(visible_channels,int(count));
+            last_data=Clock::now();
+            if(!channels){
+                close_stream();
+                finished=true;
+                return;
+            }
+        }
+        if(paused)return;
         const auto target=std::max(points,size_t(std::clamp(position-start_position,0.,1.e8)*scope_sample_rate));
         if(frames>=target)return;
         const size_t stride=size_t(channels)*sizeof(float);
@@ -321,11 +351,8 @@ public:
         while(frames<target&&budget>0){
             const size_t wanted=std::min({size_t(32768),budget,(target-frames)*stride-carry});
             const ssize_t got=read(pipe_fd,bytes.data()+carry,wanted);
-            if(got==0||(got<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR)){
-                close(pipe_fd);
-                pipe_fd=-1;
-                finish_child(child,Clock::now(),nullptr);
-                child=-1;
+            if(got==0||(got<0&&!would_retry())){
+                close_stream();
                 // A finished stream remains latched until the next track or reopening the window.
                 finished=true;
                 if(!frames)failed=true;
@@ -1463,7 +1490,8 @@ struct App {
         if(mode==VIS_INFO)info_scroll_since=Clock::now();
     }
     int scope_count() const {
-        return engine.active()?std::min(current_meta.channels,max_scope_channels):0;
+        return engine.active()?std::min(scope_stream.note_channels().value_or(current_meta.channels),
+                                        max_scope_channels):0;
     }
     void draw_info(Window w,int x,int y,int width,int height) {
         if(width<=0||height<=0)return;
@@ -2370,7 +2398,8 @@ struct App {
             draw_resize_grip(w,width,height);
         }
         if(!count){
-            const auto label=engine.active()?"Waiting for channels":"Play a track to see its channels";
+            const char* label="Play a track to see its channels";
+            if(engine.active())label=scope_stream.note_channels()==0?"No channels with notes":"Waiting for channels";
             text(w,16,65,label,t.txt,width-32);
             return;
         }
@@ -2400,15 +2429,14 @@ struct App {
             XSetForeground(d,gc,t.cyan);
             XDrawLines(d,w,gc,wave.data(),int(wave.size()),CoordModeOrigin);
         }
+        const int available=scope_stream.note_channels().value_or(current_meta.channels);
         std::string label=std::to_string(count)+(count==1?" channel":" channels");
         if(scope_stream.failed)label="Scopes unavailable";
-        else if(count<current_meta.channels)
-            label="Showing "+std::to_string(count)+" of "+std::to_string(current_meta.channels)+" channels";
+        else if(count<available)label="Showing "+std::to_string(count)+" of "+std::to_string(available)+" channels";
         text(w,12,height-11,label,t.txt,width-24);
     }
     void update_channel_scopes() {
-        const int count=scope_count();
-        if(!count||scope_file.empty()){
+        if(!engine.active()||current_meta.channels<=0||scope_file.empty()){
             if(scope_stream.started())scope_stream.stop();
             return;
         }
@@ -3378,14 +3406,17 @@ static int self_test() {
             }
             std::cout<<"PASS: "<<module.name<<" decoded stereo PCM and instrument text at "<<module.rate<<" Hz\n";
         }
-        struct ScopeFixture { const char* name; int channels,active; };
+        struct ScopeFixture { const char* name; int channels,notes,audible; };
         for(const ScopeFixture fixture:{
-            ScopeFixture{"fixture.MOD",4,0},
-            ScopeFixture{"fixture.xm",8,0},
-            ScopeFixture{"sixteen.xm",16,12},
-            ScopeFixture{"thirty-two.xm",32,31},
-            ScopeFixture{"forty.xm",40,39},
-            ScopeFixture{"surround.flac",6,2}
+            ScopeFixture{"fixture.MOD",4,1,0},
+            ScopeFixture{"fixture.xm",8,1,0},
+            ScopeFixture{"sixteen.xm",16,1,0},
+            ScopeFixture{"thirty-two.xm",32,1,0},
+            ScopeFixture{"large.xm",32,32,31},
+            ScopeFixture{"forty.xm",40,40,-1},
+            ScopeFixture{"sparse.xm",40,2,1},
+            ScopeFixture{"silent.xm",4,0,-1},
+            ScopeFixture{"surround.flac",6,-1,2}
         }){
             const auto path=(fs::path(directory)/fixture.name).string();
             const LocalMedia media(path);
@@ -3397,19 +3428,20 @@ static int self_test() {
             ScopeStream scopes;
             scopes.start(path,fixture.channels,0.);
             const auto deadline=Clock::now()+4s;
-            while(!scopes.has_samples()&&!scopes.failed&&Clock::now()<deadline){
+            while(!scopes.has_samples()&&scopes.note_channels()!=0&&!scopes.failed&&Clock::now()<deadline){
                 scopes.advance(.25);
                 std::this_thread::sleep_for(5ms);
             }
-            if(!scopes.has_samples()||scopes.failed){
-                std::cerr<<"No scope PCM for "<<fixture.name<<'\n';
+            if(scopes.failed||scopes.note_channels().value_or(-1)!=fixture.notes||
+               scopes.has_samples()!=(fixture.notes!=0)){
+                std::cerr<<"Unexpected scope channels or PCM for "<<fixture.name<<'\n';
                 return 32;
             }
-            const int displayed=std::min(fixture.channels,max_scope_channels);
+            const int displayed=std::min(scopes.note_channels().value_or(fixture.channels),max_scope_channels);
             for(int ch=0;ch<displayed;++ch){
                 const auto& waveform=scopes.samples[size_t(ch)];
                 const bool audible=std::any_of(waveform.begin(),waveform.end(),[](float v){return std::abs(v)>.003f;});
-                if(audible!=(ch==fixture.active)){
+                if(audible!=(ch==fixture.audible)){
                     std::cerr<<"Unexpected scope PCM for "<<fixture.name<<" channel "<<ch+1<<'\n';
                     return 32;
                 }

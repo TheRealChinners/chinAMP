@@ -4,12 +4,16 @@
 #include <array>
 #include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
 #include <memory>
+#include <fcntl.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -58,6 +62,8 @@ public:
     using Seek=double(*)(openmpt_module*,double);
     using Render=size_t(*)(openmpt_module*,int32_t,size_t,float*);
     using Count=int32_t(*)(openmpt_module*);
+    using PatternIndex=int32_t(*)(openmpt_module*,int32_t);
+    using PatternCommand=uint8_t(*)(openmpt_module*,int32_t,int32_t,int32_t,int);
     using Name=const char*(*)(openmpt_module*,int32_t);
     using Destroy=void(*)(openmpt_module*);
     using ReleaseString=void(*)(const char*);
@@ -71,6 +77,11 @@ public:
     const Seek seek=resolve<Seek>("openmpt_module_set_position_seconds");
     const Render render=resolve<Render>("openmpt_module_read_float_mono");
     const Count channels=resolve<Count>("openmpt_module_get_num_channels");
+    const Count orders=resolve<Count>("openmpt_module_get_num_orders");
+    const Count patterns=resolve<Count>("openmpt_module_get_num_patterns");
+    const PatternIndex order_pattern=resolve<PatternIndex>("openmpt_module_get_order_pattern");
+    const PatternIndex pattern_rows=resolve<PatternIndex>("openmpt_module_get_pattern_num_rows");
+    const PatternCommand command=resolve<PatternCommand>("openmpt_module_get_pattern_row_channel_command");
     const Destroy destroy=resolve<Destroy>("openmpt_module_destroy");
     const ReleaseString release_string=resolve<ReleaseString>("openmpt_free_string");
     const Metadata metadata=resolve<Metadata>("openmpt_module_get_metadata");
@@ -124,6 +135,124 @@ std::vector<unsigned char> read_module(int input){
     }
     return bytes;
 }
+
+std::vector<int> channels_with_notes(const OpenMpt& api,openmpt_module* module,int count) {
+    std::vector<int> all;
+    for(int ch=0;ch<count;++ch)all.push_back(ch);
+    if(!api.orders||!api.patterns||!api.order_pattern||!api.pattern_rows||!api.command)return all;
+    const int orders=api.orders(module),patterns=api.patterns(module);
+    if(orders<0||orders>65536||patterns<0||patterns>65536)return all;
+    std::vector<bool> seen(static_cast<size_t>(patterns));
+    std::array<bool,max_tracker_channels> used{};
+    // Scan only ordered patterns, once each. Fall back to all channels if
+    // the module is too large to check reliably within the scope startup budget.
+    size_t remaining=8'000'000;
+    int active=0;
+    for(int order=0;order<orders;++order){
+        const int pattern=api.order_pattern(module,order);
+        if(pattern<0||pattern>=patterns||seen[size_t(pattern)])continue;
+        seen[size_t(pattern)]=true;
+        const int rows=api.pattern_rows(module,pattern);
+        if(rows<0||size_t(rows)>remaining/size_t(count))return all;
+        remaining-=size_t(rows)*size_t(count);
+        for(int row=0;row<rows;++row){
+            for(int ch=0;ch<count;++ch){
+                if(used[size_t(ch)])continue;
+                // Command zero reads the note. 1–120 are playable notes.
+                const auto note=api.command(module,pattern,row,ch,0);
+                if(note>=1&&note<=120){
+                    used[size_t(ch)]=true;
+                    if(++active==count)return all;
+                }
+            }
+        }
+    }
+    std::vector<int> selected;
+    for(int ch=0;ch<count;++ch)
+        if(used[size_t(ch)])selected.push_back(ch);
+    return selected;
+}
+
+constexpr size_t scope_block_frames=256;
+
+bool write_pcm(int output,const float* samples,size_t frames) {
+    const auto* data=reinterpret_cast<const char*>(samples);
+    size_t remaining=frames*sizeof(float);
+    while(remaining){
+        const ssize_t written=write(output,data,remaining);
+        if(written<0&&errno==EINTR)continue;
+        if(written<=0)return false;
+        data+=written;
+        remaining-=size_t(written);
+    }
+    return true;
+}
+
+bool render_scope_channel(const OpenMpt& api,openmpt_module* module,openmpt_module_ext* ext,
+                          const Interactive& controls,int channel,int channels,double start,int output) {
+    for(int ch=0;ch<channels;++ch){
+        if(ch!=channel&&!controls.set_channel_mute(ext,ch,1))return false;
+    }
+    std::array<float,scope_block_frames> mono{};
+    if(start>0){
+        const double at=api.seek(module,std::max(0.,start-.1));
+        if(!std::isfinite(at))return false;
+        auto remaining=size_t(std::clamp(start-at,0.,4.)*scope_sample_rate);
+        while(remaining){
+            const size_t got=api.render(module,scope_sample_rate,
+                                        std::min(remaining,mono.size()),mono.data());
+            if(!got)return false;
+            remaining-=got;
+        }
+    }
+    while(const auto got=api.render(module,scope_sample_rate,mono.size(),mono.data())){
+        if(!write_pcm(output,mono.data(),got))return false;
+    }
+    return true;
+}
+
+struct ScopeWorkers {
+    struct Channel {pid_t pid;int input;};
+    std::vector<Channel> channels;
+
+    ~ScopeWorkers(){
+        for(const auto& worker:channels){
+            if(worker.input>=0)close(worker.input);
+            if(worker.pid>0)kill(worker.pid,SIGKILL);
+        }
+        for(const auto& worker:channels){
+            if(worker.pid>0)
+                while(waitpid(worker.pid,nullptr,0)<0&&errno==EINTR){}
+        }
+    }
+
+    // Fill a block so reads from different pipes stay aligned on frame boundaries.
+    static std::optional<size_t> read_block(Channel& worker,std::array<float,scope_block_frames>& mono) {
+        if(worker.input<0)return 0;
+        auto* data=reinterpret_cast<char*>(mono.data());
+        size_t received=0;
+        const size_t target=mono.size()*sizeof(float);
+        while(received<target){
+            const ssize_t got=read(worker.input,data+received,target-received);
+            if(got<0&&errno==EINTR)continue;
+            if(got<0)return std::nullopt;
+            if(!got){
+                close(worker.input);
+                worker.input=-1;
+                int status=0;
+                pid_t done;
+                do {done=waitpid(worker.pid,&status,0);} while(done<0&&errno==EINTR);
+                worker.pid=-1;
+                if(done<0||!WIFEXITED(status)||WEXITSTATUS(status)!=0)return std::nullopt;
+                break;
+            }
+            received+=size_t(got);
+        }
+        if(received%sizeof(float))return std::nullopt;
+        return received/sizeof(float);
+    }
+};
+
 }
 
 std::optional<TrackerInfo> read_tracker_info(int input){
@@ -164,68 +293,78 @@ std::optional<TrackerInfo> read_tracker_info(int input){
 bool render_tracker_scopes(int input,int count,double start){
     if(count<1||count>max_scope_channels||
        !std::isfinite(start)||start<0)return false;
-    // The scopes render isolated copies of the module. Bound the total
-    // memory even when an encoded module expands to much larger samples.
     rlimit limit{};
     if(getrlimit(RLIMIT_AS,&limit)!=0)return false;
     limit.rlim_cur=std::min(limit.rlim_cur,rlim_t(768)*1024*1024);
     if(setrlimit(RLIMIT_AS,&limit)!=0)return false;
 
-    const auto bytes=read_module(input);
-    if(bytes.empty())return false;
     const OpenMpt api;
     if(!api.ext_create||!api.ext_destroy||!api.ext_module||!api.ext_interface||
        !api.channels||!api.seek||!api.render)return false;
-    const auto quiet=[](const char*,void*){};
     using Module=std::unique_ptr<openmpt_module_ext,OpenMpt::ExtDestroy>;
-    std::vector<Module> modules;
-    constexpr size_t block_frames=256;
-    std::array<float,block_frames> mono{};
-    for(int c=0;c<count;++c){
-        Module ext(api.ext_create(bytes.data(),bytes.size(),quiet,nullptr,nullptr,nullptr,
-                                  nullptr,nullptr,nullptr),api.ext_destroy);
-        if(!ext)return false;
-        Interactive controls{};
-        if(!api.ext_interface(ext.get(),"interactive",&controls,sizeof controls)||
-           !controls.set_channel_mute)return false;
-        auto* module=api.ext_module(ext.get());
-        if(!module)return false;
-        const int channels=api.channels(module);
-        if(channels<count||channels>max_tracker_channels)return false;
-        for(int ch=0;ch<channels;++ch){
-            if(ch!=c&&!controls.set_channel_mute(ext.get(),ch,1))return false;
-        }
-        if(start>0){
-            const double at=api.seek(module,std::max(0.,start-.1));
-            if(!std::isfinite(at))return false;
-            auto remaining=size_t(std::clamp(start-at,0.,4.)*scope_sample_rate);
-            while(remaining){
-                const size_t got=api.render(module,scope_sample_rate,
-                                            std::min(remaining,mono.size()),mono.data());
-                if(!got)return false;
-                remaining-=got;
-            }
-        }
-        modules.push_back(std::move(ext));
+    Module ext(nullptr,api.ext_destroy);
+    {
+        const auto bytes=read_module(input);
+        if(bytes.empty())return false;
+        const auto quiet=[](const char*,void*){};
+        ext.reset(api.ext_create(bytes.data(),bytes.size(),quiet,nullptr,nullptr,nullptr,
+                                 nullptr,nullptr,nullptr));
     }
-    std::array<float,block_frames*max_scope_channels> output{};
+    if(!ext)return false;
+    Interactive controls{};
+    if(!api.ext_interface(ext.get(),"interactive",&controls,sizeof controls)||
+       !controls.set_channel_mute)return false;
+    auto* module=api.ext_module(ext.get());
+    if(!module)return false;
+    const int channels=api.channels(module);
+    if(channels<count||channels>max_tracker_channels)return false;
+
+    auto selected=channels_with_notes(api,module,channels);
+    const uint8_t note_channels=uint8_t(selected.size());
+    // The tracker stream starts with the number of channels with notes.
+    ssize_t sent;
+    do {sent=write(STDOUT_FILENO,&note_channels,sizeof note_channels);} while(sent<0&&errno==EINTR);
+    if(sent!=ssize_t(sizeof note_channels))return false;
+    if(selected.empty())return true;
+    const int visible=std::min(count,int(selected.size()));
+
+    // This helper is single threaded. Fork after loading the module so the
+    // isolated renderers share sample data through copy-on-write.
+    std::signal(SIGCHLD,SIG_DFL);
+    ScopeWorkers workers;
+    workers.channels.reserve(size_t(visible));
+    const pid_t supervisor=getpid();
+    for(int column=0;column<visible;++column){
+        int pipe_fds[2];
+        if(pipe2(pipe_fds,O_CLOEXEC)!=0)return false;
+        const pid_t child=fork();
+        if(child==0){
+            if(prctl(PR_SET_PDEATHSIG,SIGKILL)!=0||getppid()!=supervisor)_exit(1);
+            close(pipe_fds[0]);
+            close(STDOUT_FILENO);
+            close(input);
+            for(const auto& worker:workers.channels)close(worker.input);
+            const bool ok=render_scope_channel(api,module,ext.get(),controls,selected[size_t(column)],channels,start,pipe_fds[1]);
+            _exit(ok?0:1);
+        }
+        close(pipe_fds[1]);
+        if(child<0){close(pipe_fds[0]);return false;}
+        workers.channels.push_back({child,pipe_fds[0]});
+    }
+    ext.reset();
+
+    std::array<float,scope_block_frames> mono{};
+    std::array<float,scope_block_frames*max_scope_channels> output{};
     for(;;){
         size_t frames=0;
-        for(int c=0;c<count;++c){
-            const size_t got=api.render(api.ext_module(modules[size_t(c)].get()),
-                                        scope_sample_rate,mono.size(),mono.data());
-            frames=std::max(frames,got);
-            for(size_t i=0;i<mono.size();++i)output[i*size_t(count)+size_t(c)]=i<got?mono[i]:0.f;
+        for(int column=0;column<visible;++column){
+            auto got=ScopeWorkers::read_block(workers.channels[size_t(column)],mono);
+            if(!got)return false;
+            frames=std::max(frames,*got);
+            for(size_t i=0;i<mono.size();++i)
+                output[i*size_t(visible)+size_t(column)]=i<*got?mono[i]:0.f;
         }
         if(!frames)return true;
-        const auto* data=reinterpret_cast<const char*>(output.data());
-        size_t bytes_left=frames*size_t(count)*sizeof(float);
-        while(bytes_left){
-            const ssize_t written=write(STDOUT_FILENO,data,bytes_left);
-            if(written<0&&errno==EINTR)continue;
-            if(written<=0)return false;
-            data+=written;
-            bytes_left-=size_t(written);
-        }
+        if(!write_pcm(STDOUT_FILENO,output.data(),frames*size_t(visible)))return false;
     }
 }
