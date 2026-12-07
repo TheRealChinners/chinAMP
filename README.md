@@ -1,4 +1,4 @@
-# chinAMP 0.6.4 for Linux
+# chinAMP 0.6.5 for Linux
 
 Small, independently written, audio player inspired by the *layout* of classic Winamp. This is **not** a port or distribution of Winamp source, executable code or skins. Original code is provided under this project's MIT licence; third-party tools and their owners are credited in `THIRD_PARTY.md`.
 
@@ -27,7 +27,7 @@ The player, equalizer and playlist use a dark purple palette. The player highlig
 - **WAV export:** the marked A–B segment exports asynchronously to `~/Music/chinAMP Loops/` as a **stereo 44.1 kHz 24-bit PCM WAV**. The exported source is at **original speed/pitch**, not the current playback adjustments. If **Vinyl** is enabled, its de-click filter also processes the export. Existing filenames receive numbered suffixes and are not overwritten. An actual X11 GUI A/B→WAV export test is included.
 - **Less bass-dominated spectrogram:** still logarithmic in frequency, with a gentle high-frequency tilt, darker floor and slower time history (~65 ms per column) so the tiny display retains more of the vocals/treble. Click the visualizer to cycle Scope → Spectrum → Spectrogram → VU → Stereo phase → Info.
 - **Scrolling Info:** Press **I** to switch between Info and Spectrum, or click the visualizer to cycle to Info. Info shows module instrument and sample names and any song message. For MP3, FLAC and other tagged audio it shows fields such as title, artist, album, comment and lyrics when present. Long lines wrap and scroll vertically. Consecutive blank lines become a single blank line.
-- **Channel scopes.** Click **Scopes** beside **Equalizer** and **Playlist** or press **C** to show or hide the panel. Its visibility and dock position are saved separately from the player’s visualizer mode. It shows waveforms from the tracker pattern channels or the source audio channels of formats such as MP3 and FLAC. The grid adapts to the channel count and balances partially filled rows. It arranges 28 channels in seven rows of four, displays up to 32 channels at once and shows the source total when there are more. The scopes follow the source position before EQ and other audio effects.
+- **Channel scopes.** Click **Scopes** beside **Equalizer** and **Playlist** or press **C** to show or hide the panel. Its visibility and dock position are saved separately from the player’s visualizer mode. It shows waveforms from the tracker pattern channels or the source audio channels of formats such as MP3 and FLAC. The grid uses evenly aligned columns and keeps unused cells blank. Ten channels use two rows of five, fourteen use two rows of seven, and twenty-eight use seven rows of four. The panel shows up to 32 channels and gives the source total when there are more. The scopes follow the source position before EQ and other audio effects.
 - **Source format:** source bit-depth (when meaningful and available) and source sampling rate (e.g. `24-bit / 44.1 kHz`) shown under the time counter. For lossy formats, a codec name appears instead of inventing a PCM bit depth.
 - Corrected the volume hitbox to match the drawn slider. Preserved post-EQ stereo VU bars and peak hold.
 
@@ -49,7 +49,7 @@ Download the [official appimagetool AppImage](https://github.com/AppImage/appima
 ```bash
 chmod +x "$HOME/Downloads/appimagetool-x86_64.AppImage"
 APPIMAGETOOL="$HOME/Downloads/appimagetool-x86_64.AppImage" ./scripts/build-appimage.sh
-./dist/chinAMP-0.6.4-x86_64.AppImage "$HOME/Music"
+./dist/chinAMP-0.6.5-x86_64.AppImage "$HOME/Music"
 ```
 
 The pipeline builds, runs the configured tests, stages the desktop entry and icon, and smoke-tests the AppImage. You can pass an output directory as its first argument. Run the full suite with `ctest --test-dir build-appimage --output-on-failure`. Install `xvfb` and `xauth` before configuring to include the X11 integration tests.

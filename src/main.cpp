@@ -1186,28 +1186,26 @@ struct Theme {
     unsigned long bg,frame,head,button,hover,txt,dim,green,blue,yellow,bar;
     unsigned long edge,shadow,metal,glass,cyan,bright,slot,low,accent,red,amber;
 };
-struct ScopeGrid {
-    int rows,columns;
-    int scopes_in_row(int count,int row) const {
-        return count/rows+(row<count%rows?1:0);
-    }
-};
+struct ScopeGrid { int rows,columns; };
 
 static ScopeGrid choose_scope_grid(int channels) {
-    const int count=std::clamp(channels,0,max_scope_channels);
+    constexpr int max_columns=8,max_rows=8;
+    const int count=std::clamp(channels,1,max_scope_channels);
     switch(count){
     case 6:return {3,2};
     case 8:return {2,4};
     case 16:return {2,8};
-    case 24:return {4,8};
+    case 24:return {4,6};
     case 28:return {7,4};
     case 32:return {8,4};
     default:break;
     }
-    if(count<=4)return {1,std::max(1,count)};
-    const int target_columns=std::min(8,int(std::lround(std::sqrt(2.*count))));
-    const int rows=(count+target_columns-1)/target_columns;
-    return {rows,(count+rows-1)/rows};
+    const int fewest_rows=(count+max_columns-1)/max_columns;
+    // Prefer complete rows and give the waveforms as much height as possible.
+    for(int rows=fewest_rows;rows<=std::min(count,max_rows);++rows){
+        if(count%rows==0)return {rows,count/rows};
+    }
+    return {fewest_rows,(count+fewest_rows-1)/fewest_rows};
 }
 
 struct App {
@@ -2381,27 +2379,26 @@ struct App {
         const int row_height=(height-56)/grid.rows;
         const int cell_height=row_height-(row_height<18?2:4);
         const auto next=scope_stream.write_position();
-        int ch=0;
-        for(int row=0;row<grid.rows;++row){
-            const int cells=grid.scopes_in_row(count,row);
-            const int left=8+(grid.columns-cells)*cell_width/2;
-            const int y=33+row*row_height;
-            for(int col=0;col<cells;++col,++ch){
-                const int x=left+col*cell_width;
-                inset(w,x,y,cell_width-6,cell_height);
-                const int half=(cell_height-3)/2;
-                const int mid=y+cell_height/2;
-                const int wave_width=cell_width-20;
-                line(w,x+7,mid,x+7+wave_width,mid,t.frame);
-                std::array<XPoint,ScopeStream::points> wave{};
-                const auto& values=scope_stream.samples[size_t(ch)];
-                for(size_t i=0;i<wave.size();++i){
-                    const auto v=values[(next+i)%values.size()];
-                    wave[i]={short(x+7+int(i)*wave_width/int(wave.size()-1)),short(mid-std::lround(v*half))};
-                }
-                XSetForeground(d,gc,t.cyan);
-                XDrawLines(d,w,gc,wave.data(),int(wave.size()),CoordModeOrigin);
+        for(int ch=0;ch<grid.rows*grid.columns;++ch){
+            const int x=8+(ch%grid.columns)*cell_width;
+            const int y=33+(ch/grid.columns)*row_height;
+            if(ch>=count){
+                outline(w,x,y,cell_width-6,cell_height,t.slot);
+                continue;
             }
+            inset(w,x,y,cell_width-6,cell_height);
+            const int half=(cell_height-3)/2;
+            const int mid=y+cell_height/2;
+            const int wave_width=cell_width-20;
+            line(w,x+7,mid,x+7+wave_width,mid,t.frame);
+            std::array<XPoint,ScopeStream::points> wave{};
+            const auto& values=scope_stream.samples[size_t(ch)];
+            for(size_t i=0;i<wave.size();++i){
+                const auto v=values[(next+i)%values.size()];
+                wave[i]={short(x+7+int(i)*wave_width/int(wave.size()-1)),short(mid-std::lround(v*half))};
+            }
+            XSetForeground(d,gc,t.cyan);
+            XDrawLines(d,w,gc,wave.data(),int(wave.size()),CoordModeOrigin);
         }
         std::string label=std::to_string(count)+(count==1?" channel":" channels");
         if(scope_stream.failed)label="Scopes unavailable";
@@ -3219,9 +3216,11 @@ struct App {
 static int self_test() {
     struct GridFixture { int channels,rows,columns; };
     for(const GridFixture fixture:{
-        GridFixture{1,1,1},GridFixture{4,1,4},GridFixture{5,2,3},
+        GridFixture{1,1,1},GridFixture{4,1,4},GridFixture{5,1,5},
         GridFixture{6,3,2},GridFixture{8,2,4},GridFixture{9,3,3},
-        GridFixture{16,2,8},GridFixture{24,4,8},GridFixture{28,7,4},GridFixture{32,8,4},
+        GridFixture{10,2,5},GridFixture{13,2,7},GridFixture{14,2,7},
+        GridFixture{16,2,8},GridFixture{24,4,6},GridFixture{26,4,7},
+        GridFixture{28,7,4},GridFixture{31,4,8},GridFixture{32,8,4},
         GridFixture{40,8,4}
     }){
         const auto grid=choose_scope_grid(fixture.channels);
@@ -3229,13 +3228,13 @@ static int self_test() {
     }
     for(int count=1;count<=max_scope_channels;++count){
         const auto grid=choose_scope_grid(count);
-        int shown=0;
-        for(int row=0;row<grid.rows;++row){
-            const int in_row=grid.scopes_in_row(count,row);
-            if(in_row<1||in_row>grid.columns||grid.scopes_in_row(count,0)-in_row>1)return 34;
-            shown+=in_row;
+        const int cells=grid.rows*grid.columns;
+        if(grid.rows<1||grid.rows>8||grid.columns<1||grid.columns>8||
+           cells<count||cells-count>=grid.columns)return 34;
+        if(cells==count)continue;
+        for(int columns=1;columns<=8;++columns){
+            if(count%columns==0&&count/columns<=8)return 34;
         }
-        if(shown!=count)return 34;
     }
     Playlist pl;
     pl.files.resize(120000,"/fake/song.flac");
