@@ -221,17 +221,22 @@ int main(){
     Window scopes=0,dock_scopes=0;
     if(!check(wait_for([&]{return (scopes=named(d,root,"chinAMP - Channel scopes"));}),
               "Scopes button opens the floating panel"))return 9;
-    ok=check(size(d,scopes)==size(d,dock_eq)&&visualizer(d,main)==info,
-             "Floating scopes match the EQ size and preserve Info")&&ok;
-    move(d,scopes,x,y+213);
+    ok=check(size(d,scopes)==std::make_pair(520,257)&&visualizer(d,main)==info,
+             "Floating scopes start at the default panel size and preserve Info")&&ok;
+    const auto eq_size=size(d,dock_eq);
+    XResizeWindow(d,scopes,500,225);
+    XSync(d,False);
+    ok=check(wait_for([&]{return size(d,scopes)==std::make_pair(500,225);})&&size(d,dock_eq)==eq_size,
+             "Floating scopes can be resized independently of the EQ")&&ok;
+    move(d,scopes,x,y+472);
     if(!check(wait_for([&]{return (dock_scopes=named(d,main,"chinAMP - Channel scopes"));}),
-              "Scopes snap into the slot above the EQ"))return 10;
+              "Dropping Scopes below the EQ docks it above the EQ"))return 10;
     auto has_scope_stack=[&]{
         const auto [px,py]=position(d,main);
-        return size(d,dock_scopes)==size(d,dock_eq)&&
+        return size(d,dock_scopes)==std::make_pair(eq_size.first,225)&&
                position(d,dock_scopes)==std::make_pair(px,py+213)&&
-               position(d,dock_eq)==std::make_pair(px,py+470)&&
-               position(d,dock_list)==std::make_pair(px,py+727);
+               position(d,dock_eq)==std::make_pair(px,py+438)&&
+               position(d,dock_list)==std::make_pair(px,py+695);
     };
     ok=check(wait_for(has_scope_stack),"Scopes, EQ and playlist stack without overlap")&&ok;
     move(d,main,x+20,y+12);
@@ -247,8 +252,9 @@ int main(){
     ok=check(wait_for([&]{return visualizer(d,main)==info;}),
              "Toggling scopes keeps Info selected")&&ok;
     click(d,dock_scopes,548,12);
-    ok=check(wait_for([&]{return viewable(d,scopes)&&!viewable(d,dock_scopes)&&viewable(d,dock_eq);}),
-             "Float detaches just the scopes")&&ok;
+    ok=check(wait_for([&]{return viewable(d,scopes)&&!viewable(d,dock_scopes)&&viewable(d,dock_eq)&&
+                                size(d,scopes)==std::make_pair(500,225);}),
+             "Float restores the scopes' independent size")&&ok;
     click(d,main,548,12);
     ok=check(wait_for([&]{return viewable(d,dock_scopes)&&has_scope_stack();}),
              "Link also docks the scopes")&&ok;

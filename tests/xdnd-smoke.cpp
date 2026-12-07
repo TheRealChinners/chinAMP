@@ -3,6 +3,7 @@
 #include <X11/keysym.h>
 #include <unistd.h>
 #include <cstring>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -38,8 +39,9 @@ static void send(Display* d,Window target,Atom type,long src,long a=0,long b=0,l
     XSendEvent(d,target,False,NoEventMask,&m);XFlush(d);
 }
 int main(int argc,char** argv) {
-    if(argc<2||argc>3){std::cerr<<"Usage: xdnd-smoke /absolute/music-file.wav [--docked]\n";return 2;}
-    const bool docked=argc==3&&std::string(argv[2])=="--docked";
+    if(argc<2||argc>3)return 2;
+    const std::string mode=argc==3?argv[2]:"";
+    const bool docked=mode=="--docked";
     Display* d=XOpenDisplay(nullptr);
     if(!d)return 3;
     Window root=DefaultRootWindow(d),target=None,main=None;
@@ -67,6 +69,28 @@ int main(int argc,char** argv) {
         }
         if(!target){std::cerr<<"No embedded playlist\n";return 4;}
     }
+    const Window playlist=target;
+    Window hovered=playlist;
+    if(mode=="--player")hovered=target=main;
+    if(mode=="--grouped-playlist")target=main;
+    if(mode=="--equalizer")hovered=target=locate(d,root,"chinAMP - Equalizer");
+    if(mode=="--scopes"){
+        XEvent show{};
+        show.xbutton.type=ButtonPress;
+        show.xbutton.display=d;
+        show.xbutton.window=main;
+        show.xbutton.button=1;
+        show.xbutton.x=250;
+        show.xbutton.y=13;
+        XSendEvent(d,main,False,ButtonPressMask,&show);
+        XFlush(d);
+        for(int i=0;i<40;++i){
+            hovered=target=locate(d,root,"chinAMP - Channel scopes");
+            if(target)break;
+            std::this_thread::sleep_for(100ms);
+        }
+    }
+    if(!target){std::cerr<<"No drop target\n";return 4;}
     Atom aware=XInternAtom(d,"XdndAware",False);
     Atom typ;int fmt;unsigned long count,left;unsigned char* ptr=nullptr;
     if(XGetWindowProperty(d,target,aware,0,1,False,XA_ATOM,
@@ -84,7 +108,11 @@ int main(int argc,char** argv) {
     Atom copy=XInternAtom(d,"XdndActionCopy",False);
     XSetSelectionOwner(d,selection,source,CurrentTime);
     send(d,target,enter,source,5L<<24,uri,0,0);
-    send(d,target,position,source,0,0,0,copy);
+    Window child=0;
+    int x=0,y=0;
+    XTranslateCoordinates(d,hovered,root,35,65,&x,&y,&child);
+    const auto packed=uint32_t(uint16_t(x))<<16|uint16_t(y);
+    send(d,target,position,source,0,long(packed),0,copy);
     bool got_status=false,got_request=false,got_done=false;
     std::string url="file://";
     for(char c:std::string(argv[1]))url+=c==' '?"%20":std::string(1,c);
@@ -116,16 +144,17 @@ int main(int argc,char** argv) {
     if(!got_status||!got_request||!got_done) {
         std::cerr<<"Handshake incomplete "<<got_status<<got_request<<got_done<<"\n";return 7;
     }
-    // Synthetic mouse click on visible SAVE button at the default window size.
+    // Let the audio clock distinguish a queued track from a playing track.
+    std::this_thread::sleep_for(450ms);
     XEvent click{};click.xbutton.type=ButtonPress;click.xbutton.display=d;
-    click.xbutton.window=target;click.xbutton.button=1;
+    click.xbutton.window=playlist;click.xbutton.button=1;
     XWindowAttributes playlist_geometry{};
-    XGetWindowAttributes(d,target,&playlist_geometry);
+    XGetWindowAttributes(d,playlist,&playlist_geometry);
     click.xbutton.x=440;click.xbutton.y=playlist_geometry.height-43;click.xbutton.state=0;
-    XSendEvent(d,target,False,ButtonPressMask,&click);XFlush(d);
+    XSendEvent(d,playlist,False,ButtonPressMask,&click);XFlush(d);
     std::this_thread::sleep_for(100ms);
-    if(docked){
-        std::cout<<"PASS: XDND accepted by embedded playlist\n";
+    if(!mode.empty()){
+        std::cout<<"PASS: XDND accepted by "<<mode.substr(2)<<'\n';
         XDestroyWindow(d,source);XCloseDisplay(d);return 0;
     }
     // All three floating windows should be in one ICCCM window group.

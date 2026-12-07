@@ -65,8 +65,8 @@ int main(){
     }
     const auto [x,y]=origin(display,player);
     if(x!=65||y!=81||origin(display,scopes)!=std::make_pair(x,y+190)||
-       origin(display,equalizer)!=std::make_pair(x,y+447)||
-       origin(display,playlist)!=std::make_pair(x,y+704)){
+       origin(display,equalizer)!=std::make_pair(x,y+415)||
+       origin(display,playlist)!=std::make_pair(x,y+672)){
         std::cerr<<"Saved panel positions did not return\n";
         return 3;
     }

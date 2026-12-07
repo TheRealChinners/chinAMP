@@ -1200,6 +1200,7 @@ static ScopeGrid choose_scope_grid(int channels) {
     case 8:return {2,4};
     case 16:return {2,8};
     case 24:return {4,8};
+    case 28:return {7,4};
     case 32:return {8,4};
     default:break;
     }
@@ -1257,7 +1258,7 @@ struct App {
     VisualMode visual_mode=VIS_SPECTRUM;
     ScopeStream scope_stream;
     std::string scope_file;
-    std::pair<int,int> floating_scopes_size{};
+    int floating_scopes_width=520,scopes_height=257;
     bool scopes_mapped=false,player_mapped=false;
     std::string info_text;
     std::vector<std::string> info_lines;
@@ -1271,7 +1272,7 @@ struct App {
     std::array<unsigned,2> vu_hold{{0,0}};
     std::array<Pixmap,4> buffers{};
     std::array<int,4> bufw{},bufh{};
-    bool drop_hover=false;
+    bool drop_hover=false,drop_plays=false;
     Atom xdnd_aware=0,xdnd_enter=0,xdnd_position=0,xdnd_status=0,xdnd_drop=0;
     Atom xdnd_leave=0,xdnd_finished=0,xdnd_selection=0,xdnd_action_copy=0;
     Atom xdnd_type_list=0,uri_list=0,plain_text=0,drop_property=0,incr=0;
@@ -1315,15 +1316,14 @@ struct App {
         main=XCreateSimpleWindow(d,root,mx,my,mw,mh,1,t.frame,t.bg);
         eq_win=XCreateSimpleWindow(d,root,ex,ey,ew,eh,1,t.frame,t.bg);
         list_win=XCreateSimpleWindow(d,root,lx,ly,lw,lh,1,t.frame,t.bg);
-        sy=std::min(sy,std::max(0,DisplayHeight(d,screen)-eh-48));
-        scopes_win=XCreateSimpleWindow(d,root,sx,sy,ew,eh,1,t.frame,t.bg);
+        sy=std::min(sy,std::max(0,DisplayHeight(d,screen)-scopes_height-48));
+        scopes_win=XCreateSimpleWindow(d,root,sx,sy,floating_scopes_width,scopes_height,1,t.frame,t.bg);
         XStoreName(d,scopes_win,"chinAMP - Channel scopes");
         floating_panels={eq_win,list_win,scopes_win};
-        request_floating_scopes_size();
         embedded_panels={
             XCreateSimpleWindow(d,main,0,mh,ew,eh,0,t.frame,t.bg),
             XCreateSimpleWindow(d,main,mw,0,lw,lh,0,t.frame,t.bg),
-            XCreateSimpleWindow(d,main,0,mh,mw,eh,0,t.frame,t.bg)};
+            XCreateSimpleWindow(d,main,0,mh,mw,scopes_height,0,t.frame,t.bg)};
         playlist_parent=main;
         XStoreName(d,embedded_panels[0],"chinAMP - Equalizer");
         XStoreName(d,embedded_panels[1],"chinAMP - Playlist");
@@ -1344,7 +1344,9 @@ struct App {
         }
         XSizeHints hints{};hints.flags=PMinSize;hints.min_width=480;hints.min_height=185;
         XSetWMNormalHints(d,main,&hints);
-        hints.min_width=480;hints.min_height=190;XSetWMNormalHints(d,eq_win,&hints);
+        hints.min_width=480;hints.min_height=190;
+        XSetWMNormalHints(d,eq_win,&hints);
+        XSetWMNormalHints(d,scopes_win,&hints);
         hints.min_width=400;hints.min_height=185;XSetWMNormalHints(d,list_win,&hints);
         // ICCCM client leader + shared window group for KWin taskbar grouping.
         Atom leader=XInternAtom(d,"WM_CLIENT_LEADER",False);
@@ -1560,7 +1562,7 @@ struct App {
         if(id==0)return {mx-left,my-top,mw+left+right,mh+top+bottom};
         if(id==1)return {ex-left,ey-top,ew+left+right,eh+top+bottom};
         if(id==2)return {lx-left,ly-top,lw+left+right,lh+top+bottom};
-        return {sx-left,sy-top,floating_scopes_size.first+left+right,eh+top+bottom};
+        return {sx-left,sy-top,floating_scopes_width+left+right,scopes_height+top+bottom};
     }
 
     std::array<std::chrono::steady_clock::time_point,panel_count> dock_after{};
@@ -1581,22 +1583,9 @@ struct App {
     bool panels_linked() const {
         return docked[0]&&docked[1]&&(!show_scopes||docked[scopes_panel]);
     }
-    int eq_dock_y() const {return mh+(panel_attached(scopes_panel)?eh:0);}
-    int eq_panel_width() const {return docked[0]?mw:floating_eq_width;}
-    int scopes_width() const {return docked[scopes_panel]?mw:eq_panel_width();}
-    void request_floating_scopes_size() {
-        const auto desired=std::make_pair(eq_panel_width(),eh);
-        if(desired==floating_scopes_size)return;
-        floating_scopes_size=desired;
-        XSizeHints hints{};
-        long supplied=0;
-        XGetWMNormalHints(d,floating_panels[scopes_panel],&hints,&supplied);
-        hints.flags|=PMinSize|PMaxSize;
-        hints.min_width=hints.max_width=desired.first;
-        hints.min_height=hints.max_height=desired.second;
-        XSetWMNormalHints(d,floating_panels[scopes_panel],&hints);
-        XResizeWindow(d,floating_panels[scopes_panel],desired.first,desired.second);
-    }
+    int eq_dock_y() const {return mh+(panel_attached(scopes_panel)?scopes_height:0);}
+    int left_stack_height() const {return eq_dock_y()+(panel_attached(0)?eh:0);}
+    int scopes_width() const {return docked[scopes_panel]?mw:floating_scopes_width;}
 
     void request_player_size() {
         const auto desired=std::make_pair(player_window_width,player_window_height);
@@ -1629,8 +1618,7 @@ struct App {
         const bool playlist_right=list_attached&&!playlist_below_eq;
         const bool playlist_below=list_attached&&playlist_below_eq&&!on_eq;
         const int eq_top=eq_dock_y();
-        const int left_height=eq_top+(eq_attached?eh:0);
-        request_floating_scopes_size();
+        const int left_height=left_stack_height();
         if(resize_player){
             const int width=mw+(playlist_right?floating_playlist_width:0);
             const int height=playlist_right?std::max(left_height,floating_playlist_height):
@@ -1653,7 +1641,7 @@ struct App {
         }
         if(resize_player)request_eq_height();
         if(panel_attached(scopes_panel))
-            XMoveResizeWindow(d,embedded_panels[scopes_panel],0,mh,mw,eh);
+            XMoveResizeWindow(d,embedded_panels[scopes_panel],0,mh,mw,scopes_height);
         if(eq_attached){
             ew=mw;
             XMoveResizeWindow(d,embedded_panels[0],0,eq_top,ew,eh);
@@ -1717,27 +1705,21 @@ struct App {
         }
         const Rect peer=rect_of(int(panel)+1);
         const Rect frame=rect_of(0);
-        if(panel==scopes_panel){
-            const int edge=my+mh+
-                (panel_attached(0)||(panel_attached(1)&&!playlist_on_floating_eq())?
-                    0:frame_extents[0].bottom);
+        if(panel!=1){
+            // Dropping either stacked panel on the visible group's lower edge
+            // inserts it into its slot, including when the other panel is docked.
+            const int slot=my+(panel==scopes_panel?mh:eq_dock_y());
             const int overlap=std::min(mx+mw,peer.x+peer.w)-std::max(mx,peer.x);
-            const bool above_eq=panel_attached(0)&&std::abs(edge-(peer.y+peer.h))<=tolerance;
-            if(overlap>=std::min(mw,peer.w)/3&&(std::abs(edge-peer.y)<=tolerance||above_eq))
-                set_docked(panel,true);
-        } else if(panel==0){
-            const int edge=my+eq_dock_y()+
-                (panel_attached(1)&&!playlist_on_floating_eq()?0:frame_extents[0].bottom);
-            const int overlap=std::min(mx+mw,peer.x+peer.w)-std::max(mx,peer.x);
-            const int outside=my+player_window_height+frame_extents[0].bottom;
-            const bool below_playlist=panel_attached(1)&&playlist_below_eq&&!playlist_on_floating_eq()&&
-                std::abs(outside-peer.y)<=tolerance;
-            if(overlap>=std::min(mw,peer.w)/3&&
-               (std::abs(edge-peer.y)<=tolerance||below_playlist))
+            const auto near=[&](int edge){return std::abs(edge-peer.y)<=tolerance;};
+            const bool below_stack=near(my+left_stack_height())||
+                near(my+player_window_height+frame_extents[0].bottom);
+            const bool above_eq=panel==scopes_panel&&panel_attached(0)&&
+                std::abs(slot-(peer.y+peer.h))<=tolerance;
+            if(overlap>=std::min(mw,peer.w)/3&&(near(slot)||below_stack||above_eq))
                 set_docked(panel,true);
         } else {
             const bool stacked_eq=panel_attached(0);
-            const int bottom=my+eq_dock_y()+(stacked_eq?eh:0)+frame_extents[0].bottom;
+            const int bottom=my+left_stack_height()+frame_extents[0].bottom;
             const int overlap=std::min(bottom,peer.y+peer.h)-std::max(frame.y,peer.y);
             if(!floating_eq_only&&overlap>=std::min(bottom-frame.y,peer.h)/3&&
                std::abs(mx+mw+frame_extents[0].right-peer.x)<=tolerance){
@@ -1774,7 +1756,7 @@ struct App {
             request_eq_height();
         } else if(height!=desired){
             eh=std::max(190,height-(playlist_on_floating_eq()?floating_playlist_height:0));
-            layout_panels(panel_attached(scopes_panel));
+            layout_panels(false);
         }
     }
     void update_player_size() {
@@ -1836,16 +1818,13 @@ struct App {
             if(i==0){
                 if(ew!=event.width){
                     ew=floating_eq_width=event.width;
-                    layout_panels(false);
+                    if(playlist_on_floating_eq())layout_panels(false);
                 }
             }
             else if(i==1){lw=floating_playlist_width=event.width;lh=floating_playlist_height=event.height;}
-            else if(std::make_pair(event.width,event.height)!=floating_scopes_size){
-                XWindowAttributes size{};
-                if(XGetWindowAttributes(d,event.window,&size)&&
-                   std::make_pair(size.width,size.height)!=floating_scopes_size){
-                    XResizeWindow(d,event.window,floating_scopes_size.first,floating_scopes_size.second);
-                }
+            else {
+                floating_scopes_width=event.width;
+                scopes_height=event.height;
             }
         }
     }
@@ -1865,9 +1844,13 @@ struct App {
         uri_list=atom("text/uri-list");plain_text=atom("text/plain;charset=utf-8");
         drop_property=atom("CHINAMP_DND_DATA");incr=atom("INCR");
         long version=5;
-        for(Window w:{main,eq_win,list_win,embedded_panels[0],embedded_panels[1]})
-            XChangeProperty(d,w,xdnd_aware,XA_ATOM,32,PropModeReplace,
+        const auto advertise=[&](Window window){
+            XChangeProperty(d,window,xdnd_aware,XA_ATOM,32,PropModeReplace,
                             reinterpret_cast<unsigned char*>(&version),1);
+        };
+        advertise(main);
+        for(Window w:floating_panels)advertise(w);
+        for(Window w:embedded_panels)advertise(w);
     }
     void reply_dnd(Window destination,Atom kind,bool success) {
         if(!drop_source)return;
@@ -1883,15 +1866,15 @@ struct App {
         XFlush(d);
     }
     void clear_drop(){
-        drop_hover=false;drop_source=0;drop_target=0;drop_type=0;
+        drop_hover=drop_plays=false;drop_source=0;drop_target=0;drop_type=0;
         drop_incr=false;drop_deadline={};drop_buffer.clear();
     }
     void finish_drop(bool ok) {
         reply_dnd(drop_target,xdnd_finished,ok);
         clear_drop();
     }
-    void do_drop(const std::string& data) {
-        size_t old=playlist.files.size();
+    bool do_drop(const std::string& data) {
+        const size_t old=playlist.files.size();
         std::stringstream ss(data);std::string line;
         while(std::getline(ss,line)) {
             line=trim(line);
@@ -1899,12 +1882,18 @@ struct App {
             auto path=drop_path(line);
             if(path)playlist.add_file(*path);
         }
-        if(playlist.files.size()>old) {
-            playlist.selected=old;playlist.ensure_visible(visible());
-            note="Files dropped";
-            if(old==0)start_selected();
-            else engine.set_order(playlist.files,shuffle);
+        if(playlist.files.size()==old)return false;
+        note="Files added";
+        if(drop_plays){
+            const auto first=playlist.files.begin()+old;
+            const auto playable=std::find_if(first,playlist.files.end(),[this](const auto& file){
+                return engine.has_module_support()||!module_file(file);
+            });
+            playlist.selected=playable==playlist.files.end()?old:size_t(playable-playlist.files.begin());
+            if(start_selected(0.))return true;
         }
+        engine.set_order(playlist.files,shuffle);
+        return true;
     }
     void on_selection(const XSelectionEvent& event) {
         if(drop_deadline==Clock::time_point{}||event.selection!=xdnd_selection||
@@ -1920,8 +1909,8 @@ struct App {
             drop_incr=true;drop_buffer.clear();return;
         }
         const bool accepted=result==Success&&actual==drop_type&&format==8&&remaining==0&&
-            count<=max_drop_bytes&&data&&count>0;
-        if(accepted)do_drop(std::string(reinterpret_cast<const char*>(data),count));
+            count<=max_drop_bytes&&data&&count>0&&
+            do_drop(std::string(reinterpret_cast<const char*>(data),count));
         if(data)XFree(data);
         finish_drop(accepted);
     }
@@ -1946,14 +1935,14 @@ struct App {
             finish_drop(false);
             return;
         }
-        if(count==0){do_drop(drop_buffer);finish_drop(true);}
+        if(count==0)finish_drop(do_drop(drop_buffer));
         else drop_buffer.append(reinterpret_cast<char*>(data),count);
         if(data)XFree(data);
     }
     void on_dnd(const XClientMessageEvent& event) {
         if(event.format!=32||event.data.l[0]==0)return;
         if(event.message_type==xdnd_enter) {
-            if(event.window!=main&&event.window!=eq_win&&event.window!=list_win)return;
+            if(event.window!=main&&event.window!=eq_win&&event.window!=list_win&&event.window!=scopes_win)return;
             if(drop_deadline!=Clock::time_point{})finish_drop(false);
             else clear_drop();
             drop_source=Window(event.data.l[0]);drop_target=event.window;
@@ -1974,6 +1963,12 @@ struct App {
         } else if(Window(event.data.l[0])!=drop_source||event.window!=drop_target){
             return;
         } else if(event.message_type==xdnd_position) {
+            if(drop_deadline!=Clock::time_point{})return;
+            // Some file managers address drops on docked child panels to the
+            // native player window. Use the pointer's root position in that case.
+            const uint32_t position=uint32_t(event.data.l[2]);
+            const int x=int16_t(position>>16)-mx,y=int16_t(position&0xffff)-my;
+            drop_plays=drop_target==main&&x>=0&&x<mw&&y>=0&&y<mh;
             reply_dnd(event.window,xdnd_status,drop_type!=0);
         } else if(event.message_type==xdnd_leave) {
             clear_drop();
@@ -2109,7 +2104,7 @@ struct App {
         std::string track=playlist.files.empty()?"Add music from the playlist":
             basename(playlist.files[std::min(shown,playlist.files.size()-1)]);
         inset(w,13,34,mw-26,27);
-        scroll_text(w,22,53,track,t.txt,mw-44);
+        scroll_text(w,22,53,drop_hover&&drop_plays?"Release to play":track,t.txt,mw-44);
 
         auto meters=engine.meter_snapshot();
         if(!engine.active()||engine.is_paused())meters={0.f,0.f};
@@ -2312,7 +2307,7 @@ struct App {
         int x_loop=12;
         const bool gap_enabled=engine.playlist_gap.load();
         button(w,lw-139,lh-118,127,23,gap_enabled?"Gap 0.5 s":"Gap off",gap_enabled);
-        if(drop_hover){
+        if(drop_hover&&!drop_plays){
             text(w,15,lh-99,"Release to add tracks",t.yellow,lw-164);
         } else if(loop_a_set||loop_b_set){
             const std::string markers="A "+(loop_a_set?stamp(loop_a):"—")+
@@ -2334,7 +2329,7 @@ struct App {
              t.dim,lw-30);
     }
     void draw_channel_scopes(Window w,int count) {
-        const int width=scopes_width(),height=eh;
+        const int width=scopes_width(),height=scopes_height;
         fill(w,0,0,width,height,t.bg);
         header(w,width,"chinAMP / Channel scopes");
         if(docked[scopes_panel])button(w,width-69,3,62,20,"Float");
@@ -2345,7 +2340,7 @@ struct App {
         }
         const auto grid=choose_scope_grid(count);
         const int cell_width=(width-16)/grid.columns;
-        const int row_height=(height-56)/grid.rows;
+        const int row_height=std::max(1,(height-56)/grid.rows);
         const auto next=scope_stream.write_position();
         int ch=0;
         for(int row=0;row<grid.rows;++row){
@@ -2355,7 +2350,7 @@ struct App {
             for(int col=0;col<cells;++col,++ch){
                 const int x=left+col*cell_width;
                 inset(w,x,y,cell_width-6,row_height-4);
-                const int half=(row_height-10)/2;
+                const int half=std::max(0,(row_height-10)/2);
                 const int mid=y+(row_height-4)/2;
                 const int wave_width=cell_width-20;
                 line(w,x+7,mid,x+7+wave_width,mid,t.frame);
@@ -2409,7 +2404,7 @@ struct App {
         if(show_list)draw_surface(2,list_win,lw,lh);
         if(show_scopes&&scopes_mapped&&(!docked[scopes_panel]||player_mapped)){
             update_channel_scopes();
-            draw_surface(3,scopes_win,scopes_width(),eh);
+            draw_surface(3,scopes_win,scopes_width(),scopes_height);
         }
     }
     void warn_output(std::string message){
@@ -2864,7 +2859,8 @@ struct App {
             <<equalizer.x<<' '<<equalizer.y<<' '<<floating_eq_width<<' '<<eh<<' '
             <<list.x<<' '<<list.y<<' '<<floating_playlist_width<<' '<<floating_playlist_height<<'\n';
         const auto scopes=rect_of(int(scopes_panel)+1);
-        data<<"scopes "<<show_scopes<<' '<<docked[scopes_panel]<<' '<<scopes.x<<' '<<scopes.y<<'\n';
+        data<<"scopes "<<show_scopes<<' '<<docked[scopes_panel]<<' '<<scopes.x<<' '<<scopes.y<<' '
+            <<floating_scopes_width<<' '<<scopes_height<<'\n';
         data<<"gap "<<engine.playlist_gap.load()<<'\n';
         data<<"scroll "<<playlist.top<<'\n';
         if(!playlist.files.empty()){
@@ -2937,6 +2933,11 @@ struct App {
                     attach_scopes=attached;
                     sx=std::clamp(x,0,std::max(0,DisplayWidth(d,screen)-80));
                     sy=std::clamp(y,0,std::max(0,DisplayHeight(d,screen)-48));
+                    int width,height;
+                    if(fields>>width>>height){
+                        floating_scopes_width=std::clamp(width,480,4096);
+                        scopes_height=std::clamp(height,190,2160);
+                    }
                     have_scopes_state=true;
                 }
             } else if(key=="gap"){
@@ -3017,7 +3018,7 @@ struct App {
             observed_eq_height=eh;
         }
         if(have_scopes_state){
-            XMoveWindow(d,floating_panels[scopes_panel],sx,sy);
+            XMoveResizeWindow(d,floating_panels[scopes_panel],sx,sy,floating_scopes_width,scopes_height);
             XSizeHints hints{};
             long supplied=0;
             if(XGetWMNormalHints(d,floating_panels[scopes_panel],&hints,&supplied)){
@@ -3166,7 +3167,7 @@ static int self_test() {
     for(const GridFixture fixture:{
         GridFixture{1,1,1},GridFixture{4,1,4},GridFixture{5,2,3},
         GridFixture{6,3,2},GridFixture{8,2,4},GridFixture{9,3,3},
-        GridFixture{16,2,8},GridFixture{24,4,8},GridFixture{32,8,4},
+        GridFixture{16,2,8},GridFixture{24,4,8},GridFixture{28,7,4},GridFixture{32,8,4},
         GridFixture{40,8,4}
     }){
         const auto grid=choose_scope_grid(fixture.channels);
