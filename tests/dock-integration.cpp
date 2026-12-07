@@ -67,6 +67,31 @@ static void click(Display* d,Window w,int x,int y){
     XFlush(d);
 }
 
+static void drag_bottom(Display* d,Window window,int height,int delta){
+    const auto [x,y]=position(d,window);
+    XEvent event{};
+    event.xbutton.type=ButtonPress;
+    event.xbutton.display=d;
+    event.xbutton.window=window;
+    event.xbutton.button=Button1;
+    event.xbutton.x=240;
+    event.xbutton.y=height-4;
+    event.xbutton.x_root=x+event.xbutton.x;
+    event.xbutton.y_root=y+event.xbutton.y;
+    XSendEvent(d,window,False,ButtonPressMask,&event);
+
+    XEvent motion{};
+    motion.xmotion.type=MotionNotify;
+    motion.xmotion.display=d;
+    motion.xmotion.window=window;
+    motion.xmotion.y_root=event.xbutton.y_root+delta;
+    XSendEvent(d,window,False,PointerMotionMask,&motion);
+    event.xbutton.type=ButtonRelease;
+    event.xbutton.y_root+=delta;
+    XSendEvent(d,window,False,ButtonReleaseMask,&event);
+    XFlush(d);
+}
+
 static std::pair<int,int> size(Display* d,Window window){
     XWindowAttributes attrs{};
     XGetWindowAttributes(d,window,&attrs);
@@ -161,7 +186,7 @@ int main(){
     ok=check(wait_for([&]{return viewable(d,dock_eq)&&follows_exactly();}),
              "EQ toggle restores the same dock position")&&ok;
 
-    XResizeWindow(d,main,1100,470);
+    XResizeWindow(d,main,1100,413);
     XSync(d,False);
     ok=check(wait_for([&]{
         auto [x,y]=position(d,main);
@@ -176,9 +201,9 @@ int main(){
     auto [x,y]=position(d,main);
     move(d,eq,x,y+214);
     ok=check(wait_for([&]{return viewable(d,dock_eq);}),"EQ reattaches below the player")&&ok;
-    move(d,playlist,x,y+472);
+    move(d,playlist,x,y+415);
     ok=check(wait_for([&]{
-        return viewable(d,dock_list)&&position(d,dock_list)==std::make_pair(x,y+470);
+        return viewable(d,dock_list)&&position(d,dock_list)==std::make_pair(x,y+413);
     }),"Playlist stacks below the EQ in its own slot")&&ok;
     click(d,main,548,12);
     if(!wait_for([&]{return viewable(d,eq)&&viewable(d,playlist);}))return 6;
@@ -193,23 +218,23 @@ int main(){
              "Playlist stays attached without the EQ")&&ok;
     move(d,eq,x,y+574);
     ok=check(wait_for([&]{
-        return viewable(d,dock_eq)&&position(d,dock_list)==std::make_pair(x,y+470);
+        return viewable(d,dock_eq)&&position(d,dock_list)==std::make_pair(x,y+413);
     }),"Adding the EQ moves the playlist into the next slot")&&ok;
 
     click(d,main,548,12);
     if(!wait_for([&]{return viewable(d,eq)&&viewable(d,playlist);}))return 7;
     move(d,eq,820,72);
-    move(d,playlist,820,333);
+    move(d,playlist,820,276);
     ok=check(wait_for([&]{return named(d,eq,"chinAMP - Playlist")==dock_list;}),
              "Playlist docks under a floating EQ")&&ok;
     move(d,eq,790,90);
     auto eq_origin=position(d,eq);
-    ok=check(position(d,dock_list)==std::make_pair(eq_origin.first,eq_origin.second+257),
+    ok=check(position(d,dock_list)==std::make_pair(eq_origin.first,eq_origin.second+200),
              "Playlist moves with the floating EQ")&&ok;
     move(d,eq,x,y+214);
     ok=check(wait_for([&]{
         return viewable(d,dock_eq)&&named(d,main,"chinAMP - Playlist")==dock_list&&
-               position(d,dock_list)==std::make_pair(x,y+470);
+               position(d,dock_list)==std::make_pair(x,y+413);
     }),"The EQ and its playlist join the player together")&&ok;
     // Use the Info view so its pixels are stable with playback stopped.
     const auto spectrum=visualizer(d,main);
@@ -217,26 +242,26 @@ int main(){
     if(!check(wait_for([&]{return visualizer(d,main)!=spectrum;}),
               "The player switches independently to Info"))return 8;
     const auto info=visualizer(d,main);
-    click(d,main,318,12);
+    click(d,main,318,134);
     Window scopes=0,dock_scopes=0;
     if(!check(wait_for([&]{return (scopes=named(d,root,"chinAMP - Channel scopes"));}),
               "Scopes button opens the floating panel"))return 9;
-    ok=check(size(d,scopes)==std::make_pair(520,257)&&visualizer(d,main)==info,
-             "Floating scopes start at the default panel size and preserve Info")&&ok;
     const auto eq_size=size(d,dock_eq);
-    XResizeWindow(d,scopes,500,225);
+    ok=check(size(d,scopes)==std::make_pair(520,200)&&eq_size==std::make_pair(580,200)&&visualizer(d,main)==info,
+             "Floating scopes start at the default panel size and preserve Info")&&ok;
+    XResizeWindow(d,scopes,500,185);
     XSync(d,False);
-    ok=check(wait_for([&]{return size(d,scopes)==std::make_pair(500,225);})&&size(d,dock_eq)==eq_size,
+    ok=check(wait_for([&]{return size(d,scopes)==std::make_pair(500,185);})&&size(d,dock_eq)==eq_size,
              "Floating scopes can be resized independently of the EQ")&&ok;
-    move(d,scopes,x,y+472);
+    move(d,scopes,x,y+415);
     if(!check(wait_for([&]{return (dock_scopes=named(d,main,"chinAMP - Channel scopes"));}),
               "Dropping Scopes below the EQ docks it above the EQ"))return 10;
     auto has_scope_stack=[&]{
         const auto [px,py]=position(d,main);
-        return size(d,dock_scopes)==std::make_pair(eq_size.first,225)&&
+        return size(d,dock_scopes)==std::make_pair(eq_size.first,185)&&
                position(d,dock_scopes)==std::make_pair(px,py+213)&&
-               position(d,dock_eq)==std::make_pair(px,py+438)&&
-               position(d,dock_list)==std::make_pair(px,py+695);
+               position(d,dock_eq)==std::make_pair(px,py+398)&&
+               position(d,dock_list)==std::make_pair(px,py+598);
     };
     ok=check(wait_for(has_scope_stack),"Scopes, EQ and playlist stack without overlap")&&ok;
     move(d,main,x+20,y+12);
@@ -253,14 +278,25 @@ int main(){
              "Toggling scopes keeps Info selected")&&ok;
     click(d,dock_scopes,548,12);
     ok=check(wait_for([&]{return viewable(d,scopes)&&!viewable(d,dock_scopes)&&viewable(d,dock_eq)&&
-                                size(d,scopes)==std::make_pair(500,225);}),
+                                size(d,scopes)==std::make_pair(500,185);}),
              "Float restores the scopes' independent size")&&ok;
     click(d,main,548,12);
     ok=check(wait_for([&]{return viewable(d,dock_scopes)&&has_scope_stack();}),
              "Link also docks the scopes")&&ok;
+    drag_bottom(d,dock_scopes,185,-100);
+    ok=check(wait_for([&]{
+        const auto [px,py]=position(d,main);
+        return size(d,dock_scopes).second==140&&position(d,dock_eq)==std::make_pair(px,py+353);
+    }),"Docked scopes shrink with the bottom grip")&&ok;
+    drag_bottom(d,dock_eq,200,-100);
+    ok=check(wait_for([&]{
+        const auto [px,py]=position(d,main);
+        return size(d,dock_eq).second==172&&position(d,dock_list)==std::make_pair(px,py+525);
+    }),"Docked EQ shrinks with the bottom grip")&&ok;
     click(d,main,548,12);
-    ok=check(wait_for([&]{return viewable(d,scopes)&&viewable(d,eq)&&viewable(d,playlist);}),
-             "Free detaches the scopes, EQ and playlist")&&ok;
+    ok=check(wait_for([&]{return viewable(d,scopes)&&viewable(d,eq)&&viewable(d,playlist)&&
+                                size(d,scopes)==std::make_pair(500,140)&&size(d,eq).second==172;}),
+             "Free preserves the compact scope and EQ heights")&&ok;
     XCloseDisplay(d);
     return ok?0:5;
 }

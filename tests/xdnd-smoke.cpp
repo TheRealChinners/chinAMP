@@ -81,7 +81,7 @@ int main(int argc,char** argv) {
         show.xbutton.window=main;
         show.xbutton.button=1;
         show.xbutton.x=250;
-        show.xbutton.y=13;
+        show.xbutton.y=134;
         XSendEvent(d,main,False,ButtonPressMask,&show);
         XFlush(d);
         for(int i=0;i<40;++i){

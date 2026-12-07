@@ -1216,7 +1216,14 @@ struct App {
     int screen=0;
     Window main=0,eq_win=0,list_win=0,scopes_win=0,focused=0;
     static constexpr size_t scopes_panel=2,panel_count=3;
-    static constexpr int scopes_button_offset=301,scopes_button_width=78;
+    static constexpr int default_panel_height=200,old_panel_height=257;
+    static constexpr int min_eq_height=172,min_scopes_height=140;
+    static constexpr int resize_grip_height=8,eq_slider_top=112;
+    static constexpr int panel_toggle_y=124,panel_toggle_height=18;
+    static constexpr std::array<size_t,panel_count> toggle_panels={scopes_panel,0,1};
+    static constexpr std::array<int,panel_count> toggle_offsets={282,215,122};
+    static constexpr std::array<int,panel_count> toggle_widths={62,88,79};
+    static constexpr std::array<const char*,panel_count> toggle_labels={"Scopes","Equalizer","Playlist"};
     std::array<Window,panel_count> floating_panels{},embedded_panels{};
     Window keyboard_panel=0;
     std::array<bool,panel_count> docked{},floating_ready{};
@@ -1227,9 +1234,11 @@ struct App {
     int floating_eq_width=520,floating_playlist_width=520,floating_playlist_height=360;
     bool playlist_below_eq=false,playlist_with_eq=false;
     Window playlist_parent=0;
-    int observed_eq_height=257;
+    int observed_eq_height=default_panel_height;
     std::optional<int> eq_resize_height;
     std::chrono::steady_clock::time_point eq_resize_deadline{};
+    struct PanelResize {size_t panel;int height,root_y;};
+    std::optional<PanelResize> panel_resize;
     GC gc=0; XFontStruct* font=nullptr;XFontSet font_set=nullptr;
     Atom wm_delete=0;
     Theme t{};
@@ -1249,7 +1258,7 @@ struct App {
     std::atomic<int> export_status{0}; // 0 idle, 1 running, 2 saved, -1 failed
     int pitch_preview=0;
     int drag_band=0;
-    int mw=520,mh=190,ew=520,eh=257,lw=520,lh=360;
+    int mw=520,mh=190,ew=520,eh=default_panel_height,lw=520,lh=360;
     int mx=120,my=85,ex=120,ey=298,lx=650,ly=85,sx=120,sy=580;
     std::chrono::steady_clock::time_point last_click{};
     size_t click_track=size_t(-1), playing_index=size_t(-1);
@@ -1258,7 +1267,7 @@ struct App {
     VisualMode visual_mode=VIS_SPECTRUM;
     ScopeStream scope_stream;
     std::string scope_file;
-    int floating_scopes_width=520,scopes_height=257;
+    int floating_scopes_width=520,scopes_height=default_panel_height;
     bool scopes_mapped=false,player_mapped=false;
     std::string info_text;
     std::vector<std::string> info_lines;
@@ -1344,8 +1353,9 @@ struct App {
         }
         XSizeHints hints{};hints.flags=PMinSize;hints.min_width=480;hints.min_height=185;
         XSetWMNormalHints(d,main,&hints);
-        hints.min_width=480;hints.min_height=190;
+        hints.min_width=480;hints.min_height=min_eq_height;
         XSetWMNormalHints(d,eq_win,&hints);
+        hints.min_height=min_scopes_height;
         XSetWMNormalHints(d,scopes_win,&hints);
         hints.min_width=400;hints.min_height=185;XSetWMNormalHints(d,list_win,&hints);
         // ICCCM client leader + shared window group for KWin taskbar grouping.
@@ -1608,7 +1618,7 @@ struct App {
         XSizeHints hints{};
         hints.flags=PMinSize;
         hints.min_width=480;
-        hints.min_height=190+(playlist_on_floating_eq()?floating_playlist_height:0);
+        hints.min_height=min_eq_height+(playlist_on_floating_eq()?floating_playlist_height:0);
         XSetWMNormalHints(d,floating_panels[0],&hints);
         XResizeWindow(d,floating_panels[0],floating_eq_width,desired);
     }
@@ -1659,6 +1669,7 @@ struct App {
     void set_docked(size_t panel,bool attach,bool relayout=true) {
         if(docked[panel]==attach)return;
         Window& active=panel_window(panel);
+        if(panel_resize&&panel_resize->panel==panel)panel_resize.reset();
         XUnmapWindow(d,active);
         if(keyboard_panel==active)keyboard_panel=0;
         docked[panel]=attach;
@@ -1668,7 +1679,8 @@ struct App {
         active=attach?embedded_panels[panel]:floating_panels[panel];
         if(!attach){
             if(panel==0)ew=floating_eq_width;
-            else if(panel==1){
+            else if(panel==scopes_panel)XResizeWindow(d,active,floating_scopes_width,scopes_height);
+            else {
                 lw=floating_playlist_width;
                 lh=floating_playlist_height;
                 playlist_below_eq=playlist_with_eq=false;
@@ -1682,6 +1694,7 @@ struct App {
         Window window=panel_window(panel);
         if(visible)XMapRaised(d,window);
         else {
+            if(panel_resize&&panel_resize->panel==panel)panel_resize.reset();
             XUnmapWindow(d,window);
             if(keyboard_panel==window)keyboard_panel=0;
             if(panel==scopes_panel){
@@ -1755,7 +1768,7 @@ struct App {
         if(requested&&*requested!=desired){
             request_eq_height();
         } else if(height!=desired){
-            eh=std::max(190,height-(playlist_on_floating_eq()?floating_playlist_height:0));
+            eh=std::max(min_eq_height,height-(playlist_on_floating_eq()?floating_playlist_height:0));
             layout_panels(false);
         }
     }
@@ -1824,7 +1837,7 @@ struct App {
             else if(i==1){lw=floating_playlist_width=event.width;lh=floating_playlist_height=event.height;}
             else {
                 floating_scopes_width=event.width;
-                scopes_height=event.height;
+                scopes_height=std::max(min_scopes_height,event.height);
             }
         }
     }
@@ -2094,7 +2107,6 @@ struct App {
         fill(w,0,0,mw,mh,t.bg);
         header(w,mw,"chinAMP / Player");
         const bool linked=panels_linked();
-        button(w,mw-scopes_button_offset,3,scopes_button_width,20,"Scopes",show_scopes);
         button(w,mw-217,3,140,20,
                "@"+std::to_string(engine.output_rate()/1000)+" kHz",
                engine.output_rate()!=STANDARD_RATE);
@@ -2165,8 +2177,9 @@ struct App {
         text(w,vu_x+5,viz_top+64,"L",t.dim,10);
         text(w,vu_x+15,viz_top+64,"R",t.dim,10);
 
-        button(w,mw-230,124,92,18,"Equalizer",show_eq);
-        button(w,mw-132,124,89,18,"Playlist",show_list);
+        for(size_t i=0;i<panel_count;++i)
+            button(w,mw-toggle_offsets[i],panel_toggle_y,toggle_widths[i],panel_toggle_height,
+                   toggle_labels[i],panel_visible(toggle_panels[i]));
         inset(w,13,142,mw-26,12);
         double dur=engine.track_duration.load();
         if(dur>0){
@@ -2221,6 +2234,28 @@ struct App {
         }
         text(w,x-ink.x-ink.width/2,y-ink.y-ink.height/2,label,t.dim);
     }
+    void draw_resize_grip(Window w,int width,int height) {
+        fill(w,width/2-22,height-5,44,2,t.accent);
+    }
+    bool begin_panel_resize(const XButtonEvent& button) {
+        if(button.button!=Button1)return false;
+        const bool scopes=button.window==embedded_panels[scopes_panel];
+        if(!scopes&&button.window!=embedded_panels[0])return false;
+        const size_t panel=scopes?scopes_panel:0;
+        const int height=scopes?scopes_height:eh;
+        if(!panel_attached(panel)||button.y<height-resize_grip_height||button.y>=height)return false;
+        panel_resize=PanelResize{panel,height,button.y_root};
+        return true;
+    }
+    void resize_docked_panel(int root_y) {
+        const bool scopes=panel_resize->panel==scopes_panel;
+        int& height=scopes?scopes_height:eh;
+        const int next=std::clamp(panel_resize->height+root_y-panel_resize->root_y,
+                                  scopes?min_scopes_height:min_eq_height,2160);
+        if(height==next)return;
+        height=next;
+        layout_panels(true);
+    }
     void draw_eq(Window w){
         fill(w,0,0,ew,eh,t.bg);
         header(w,ew,"chinAMP  /  Equalizer");
@@ -2243,8 +2278,7 @@ struct App {
         draw_adjustment(w,sx,69,sw,14,speed,98);
         text(w,232,82,(speed>0?"+":"")+std::to_string(speed)+"%",t.green,50);
         inset(w,12,104,ew-24,eh-114);
-        int top=118,bottom=eh-33,range=bottom-top;
-        if(range<30)return;
+        const int top=eq_slider_top,bottom=eh-33,range=bottom-top;
         const int left=47,step=(ew-91)/10;
         for(int j=0;j<11;j++){
             int x=left+j*step;
@@ -2265,6 +2299,7 @@ struct App {
         draw_gain_label(w,23,top,"+");
         draw_gain_label(w,23,top+range/2,"0");
         draw_gain_label(w,23,bottom,"-");
+        if(docked[0])draw_resize_grip(w,ew,eh);
     }
     size_t visible() const{return size_t(std::max(1,(lh-152)/20));}
     void draw_list(Window w) {
@@ -2332,7 +2367,10 @@ struct App {
         const int width=scopes_width(),height=scopes_height;
         fill(w,0,0,width,height,t.bg);
         header(w,width,"chinAMP / Channel scopes");
-        if(docked[scopes_panel])button(w,width-69,3,62,20,"Float");
+        if(docked[scopes_panel]){
+            button(w,width-69,3,62,20,"Float");
+            draw_resize_grip(w,width,height);
+        }
         if(!count){
             const auto label=engine.active()?"Waiting for channels":"Play a track to see its channels";
             text(w,16,65,label,t.txt,width-32);
@@ -2340,7 +2378,8 @@ struct App {
         }
         const auto grid=choose_scope_grid(count);
         const int cell_width=(width-16)/grid.columns;
-        const int row_height=std::max(1,(height-56)/grid.rows);
+        const int row_height=(height-56)/grid.rows;
+        const int cell_height=row_height-(row_height<18?2:4);
         const auto next=scope_stream.write_position();
         int ch=0;
         for(int row=0;row<grid.rows;++row){
@@ -2349,9 +2388,9 @@ struct App {
             const int y=33+row*row_height;
             for(int col=0;col<cells;++col,++ch){
                 const int x=left+col*cell_width;
-                inset(w,x,y,cell_width-6,row_height-4);
-                const int half=std::max(0,(row_height-10)/2);
-                const int mid=y+(row_height-4)/2;
+                inset(w,x,y,cell_width-6,cell_height);
+                const int half=(cell_height-3)/2;
+                const int mid=y+cell_height/2;
                 const int wave_width=cell_width-20;
                 line(w,x+7,mid,x+7+wave_width,mid,t.frame);
                 std::array<XPoint,ScopeStream::points> wave{};
@@ -2368,7 +2407,7 @@ struct App {
         if(scope_stream.failed)label="Scopes unavailable";
         else if(count<current_meta.channels)
             label="Showing "+std::to_string(count)+" of "+std::to_string(current_meta.channels)+" channels";
-        text(w,12,height-8,label,t.txt,width-24);
+        text(w,12,height-11,label,t.txt,width-24);
     }
     void update_channel_scopes() {
         const int count=scope_count();
@@ -2589,8 +2628,7 @@ struct App {
         if(previous!=pitch_preview)restart_at_current_position();
     }
     void update_eq(int x,int y) {
-        const int top=118,range=eh-33-top;
-        if(range<30)return;
+        const int top=eq_slider_top,range=eh-33-top;
         int band=std::clamp(int(std::lround(double(x-47)*10/(ew-91))),0,10);
         int gain=std::clamp(12-int(std::lround(double(y-top)*24/range)),-12,12);
         engine.eq[band].store(gain);drag_band=band;
@@ -2680,10 +2718,6 @@ struct App {
                 cycle_output_rate();
                 return;
             }
-            if(y>=3&&y<23&&x>=mw-scopes_button_offset&&x<mw-scopes_button_offset+scopes_button_width){
-                set_panel_visible(scopes_panel,!show_scopes);
-                return;
-            }
             if(y<=26 && x>=mw-74){
                 const bool attach=!panels_linked();
                 for(size_t panel=0;panel<panel_count;++panel)set_docked(panel,attach,false);
@@ -2693,13 +2727,15 @@ struct App {
             }
             int vizw=std::max(180,mw-300);
             if(y>=67&&y<=131&&x>=13&&x<=13+vizw){set_visual_mode(VisualMode((int(visual_mode)+1)%(int(VIS_INFO)+1)));return;}
-            if(y>=124&&y<142&&x>=mw-230&&x<mw-138) {
-                set_panel_visible(0,!show_eq);
-                return;
-            }
-            if(y>=124&&y<142&&x>=mw-132&&x<mw-43) {
-                set_panel_visible(1,!show_list);
-                return;
+            if(y>=panel_toggle_y&&y<panel_toggle_y+panel_toggle_height){
+                for(size_t i=0;i<panel_count;++i){
+                    const int left=mw-toggle_offsets[i];
+                    if(x>=left&&x<left+toggle_widths[i]){
+                        const size_t panel=toggle_panels[i];
+                        set_panel_visible(panel,!panel_visible(panel));
+                        return;
+                    }
+                }
             }
             int vx=13+std::max(180,mw-300)+13+44;
             int vw=(mw-41)-vx-5; // exactly matches the drawn volume bar
@@ -2861,6 +2897,7 @@ struct App {
         const auto scopes=rect_of(int(scopes_panel)+1);
         data<<"scopes "<<show_scopes<<' '<<docked[scopes_panel]<<' '<<scopes.x<<' '<<scopes.y<<' '
             <<floating_scopes_width<<' '<<scopes_height<<'\n';
+        data<<"panel-sizing 1\n";
         data<<"gap "<<engine.playlist_gap.load()<<'\n';
         data<<"scroll "<<playlist.top<<'\n';
         if(!playlist.files.empty()){
@@ -2904,7 +2941,7 @@ struct App {
         std::string line;
         if(!std::getline(rows,line)||line!="chinamp-state 1")return;
         bool attach_eq=false,attach_list=false,have_geometry=false,have_track=false;
-        bool attach_scopes=false,have_scopes_state=false,legacy_scopes=false;
+        bool attach_scopes=false,have_scopes_state=false,legacy_scopes=false,compact_panel_sizes=false;
         while(std::getline(rows,line)){
             std::istringstream fields(line);
             fields.imbue(std::locale::classic());
@@ -2936,10 +2973,13 @@ struct App {
                     int width,height;
                     if(fields>>width>>height){
                         floating_scopes_width=std::clamp(width,480,4096);
-                        scopes_height=std::clamp(height,190,2160);
+                        scopes_height=std::clamp(height,min_scopes_height,2160);
                     }
                     have_scopes_state=true;
                 }
+            } else if(key=="panel-sizing"){
+                int sizing;
+                if(fields>>sizing)compact_panel_sizes=sizing>=1;
             } else if(key=="gap"){
                 bool gap;
                 if(fields>>gap)engine.playlist_gap.store(gap);
@@ -2971,7 +3011,7 @@ struct App {
                     mw=std::clamp(player.w,480,4096);mh=std::clamp(player.h,185,2160);
                     ex=std::clamp(equalizer.x,0,max_x);ey=std::clamp(equalizer.y,0,max_y);
                     ew=floating_eq_width=std::clamp(equalizer.w,480,4096);
-                    eh=std::clamp(equalizer.h,190,2160);
+                    eh=std::clamp(equalizer.h,min_eq_height,2160);
                     lx=std::clamp(list.x,0,max_x);ly=std::clamp(list.y,0,max_y);
                     lw=floating_playlist_width=std::clamp(list.w,400,4096);
                     lh=floating_playlist_height=std::clamp(list.h,185,2160);
@@ -3010,6 +3050,11 @@ struct App {
                     loop_enabled=loop_b_set&&enabled;
                 }
             }
+        }
+        // Migrate the old default once. A later explicit resize to 257 is saved as is.
+        if(!compact_panel_sizes){
+            if(eh==old_panel_height)eh=default_panel_height;
+            if(scopes_height==old_panel_height)scopes_height=default_panel_height;
         }
         if(have_geometry){
             XMoveWindow(d,main,mx,my);
@@ -3081,6 +3126,7 @@ struct App {
                 else if(e.type==UnmapNotify){
                     if(e.xunmap.window==main){
                         player_mapped=false;
+                        panel_resize.reset();
                         if(docked[scopes_panel])scope_stream.stop();
                     } else if(e.xunmap.window==scopes_win){
                         scopes_mapped=false;
@@ -3092,17 +3138,25 @@ struct App {
                     const bool child=std::find(embedded_panels.begin(),embedded_panels.end(),clicked)!=embedded_panels.end();
                     keyboard_panel=child?clicked:0;
                     if(!child)raise_group(clicked);
-                    click(e.xbutton.window,e.xbutton.x,e.xbutton.y,e.xbutton.button);
+                    if(!begin_panel_resize(e.xbutton))
+                        click(e.xbutton.window,e.xbutton.x,e.xbutton.y,e.xbutton.button);
                 }
                 else if(e.type==ButtonRelease){
+                    if(panel_resize&&e.xbutton.button==Button1){
+                        resize_docked_panel(e.xbutton.y_root);
+                        panel_resize.reset();
+                    }
                     dragging_eq=false;
                     if(dragging_pitch)commit_pitch();
                     if(dragging_speed)commit_speed();
                 }
-                else if(e.type==MotionNotify&&e.xmotion.window==eq_win){
-                    if(dragging_eq)update_eq(e.xmotion.x,e.xmotion.y);
-                    if(dragging_pitch)update_pitch_preview(e.xmotion.x);
-                    if(dragging_speed)update_speed_preview(e.xmotion.x);
+                else if(e.type==MotionNotify){
+                    if(panel_resize)resize_docked_panel(e.xmotion.y_root);
+                    else if(e.xmotion.window==eq_win){
+                        if(dragging_eq)update_eq(e.xmotion.x,e.xmotion.y);
+                        if(dragging_pitch)update_pitch_preview(e.xmotion.x);
+                        if(dragging_speed)update_speed_preview(e.xmotion.x);
+                    }
                 }
                 else if(e.type==KeyPress){
                     const Window target=(e.xkey.window==main||e.xkey.window==playlist_parent)&&keyboard_panel?
