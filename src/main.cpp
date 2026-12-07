@@ -48,6 +48,7 @@
 #include <unordered_set>
 #include <deque>
 #include "local_network.hpp"
+#include "tracker_info.hpp"
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
@@ -64,10 +65,29 @@ static std::string lower(std::string s) {
     for(char &c:s) if(c>='A'&&c<='Z') c=char(c+32);
     return s;
 }
-static bool audio_file(const fs::path& p) {
-    static const std::array<std::string,13> ext={".mp3",".flac",".ogg",".opus",".wav",".aiff",".aif",".m4a",".aac",".wma",".mp4",".ape",".wv"};
-    const auto e=lower(p.extension().string());
-    return std::find(ext.begin(),ext.end(),e)!=ext.end();
+static constexpr std::array audio_extensions={
+    ".mp3",".flac",".ogg",".opus",".wav",".aiff",".aif",".m4a",".aac",".wma",".mp4",".ape",".wv"
+};
+static constexpr std::array module_extensions={
+    ".mod",".xm",".s3m",".it",".mptm",".669",".amf",".ams",".dbm",".digi",".dmf",".dsm",
+    ".dtm",".far",".gdm",".ice",".imf",".j2b",".m15",".mdl",".med",".mmcmp",".mms",".mo3",
+    ".mt2",".mtm",".nst",".okt",".plm",".ppm",".psm",".pt36",".ptm",".sfx",".sfx2",
+    ".st26",".stk",".stm",".stp",".ult",".umx",".wow",".xpk"
+};
+static bool module_file(const fs::path& path){
+    const auto extension=lower(path.extension().string());
+    return std::find(module_extensions.begin(),module_extensions.end(),extension)!=module_extensions.end();
+}
+static bool audio_file(const fs::path& path){
+    const auto extension=lower(path.extension().string());
+    return std::find(audio_extensions.begin(),audio_extensions.end(),extension)!=audio_extensions.end()||
+        module_file(path);
+}
+static std::string picker_filter(){
+    std::string filter="Audio, tracker modules and playlists (";
+    for(const auto* extension:audio_extensions)filter+="*"+std::string(extension)+" ";
+    for(const auto* extension:module_extensions)filter+="*"+std::string(extension)+" ";
+    return filter+"*.m3u *.m3u8)";
 }
 static std::string home_cfg() {
     const char* xdg=std::getenv("XDG_CONFIG_HOME");
@@ -146,8 +166,22 @@ static bool valid_input_path(const std::string& path){
 static constexpr const char* local_media_path="/proc/self/fd/0";
 static constexpr const char* audio_formats="aac,aiff,ape,asf,flac,mov,mp4,m4a,3gp,3g2,mj2,mp3,ogg,wav,wv";
 
+static void append_media_input(std::vector<std::string>& command,const std::string& path,
+                               bool ffprobe=false,int rate=0){
+    const bool tracker=module_file(path);
+    command.insert(command.end(),{"-protocol_whitelist","file,pipe","-format_whitelist",
+                                  tracker?"libopenmpt":audio_formats});
+    if(tracker){
+        command.insert(command.end(),{"-f","libopenmpt"});
+        if(rate)command.insert(command.end(),{"-sample_rate",std::to_string(rate)});
+    }
+    if(!ffprobe)command.push_back("-i");
+    command.push_back(local_media_path);
+}
+
 static pid_t spawn(const std::vector<std::string>& cmd,int input,int output) {
-    const auto executable=find_executable(cmd.front());
+    // The metadata worker re-execs chinAMP. Media paths never select executables.
+    const auto executable=cmd.front()=="/proc/self/exe"?cmd.front():find_executable(cmd.front());
     if(executable.empty())return -1;
     std::vector<char*> args;
     for(const auto& part:cmd)args.push_back(const_cast<char*>(part.c_str()));
@@ -225,10 +259,11 @@ static double find_matching_loop_end(const std::string& path,double start,double
     take<<std::fixed<<std::setprecision(4)<<length;
     const LocalMedia input(path);
     if(input.get()<0)return -1;
-    auto audio=capture({"ffmpeg","-hide_banner","-loglevel","error","-nostdin",
-        "-ss",pos.str(),"-protocol_whitelist","file,pipe","-format_whitelist",audio_formats,
-        "-i",local_media_path,"-vn","-sn","-dn","-t",take.str(),
-        "-f","f32le","-ar","8000","-ac","1","pipe:1"},input.get(),10s,cancel);
+    std::vector<std::string> command={"ffmpeg","-hide_banner","-loglevel","error","-nostdin","-ss",pos.str()};
+    append_media_input(command,path);
+    command.insert(command.end(),{"-vn","-sn","-dn","-t",take.str(),
+                                  "-f","f32le","-ar","8000","-ac","1","pipe:1"});
+    auto audio=capture(command,input.get(),10s,cancel);
     constexpr int SR=8000,N=512;
     size_t count=audio.size()/sizeof(float);
     if(count<size_t(2*SR+N))return -1;
@@ -293,42 +328,137 @@ static std::optional<std::string> drop_path(std::string uri) {
     if(!valid_input_path(uri)||uri[0]!='/')return std::nullopt;
     return uri;
 }
+// Keep one blank line between text blocks. Embedded tags are data, not UI markup.
+static std::string normalize_info(const std::string& raw){
+    constexpr size_t max_bytes=32768;
+    std::string result,line;
+    bool blank=false;
+    size_t lines=0;
+    auto append_line=[&]{
+        auto content=trim(std::move(line));
+        line.clear();
+        if(content.empty()){blank=!result.empty();return;}
+        if(blank)result+='\n';
+        result+=content+'\n';
+        blank=false;
+        ++lines;
+    };
+    for(size_t i=0;i<raw.size()&&i<max_bytes&&lines<384;++i){
+        const unsigned char c=raw[i];
+        if(c=='\n'||c=='\r'){
+            append_line();
+            if(c=='\r'&&i+1<raw.size()&&raw[i+1]=='\n')++i;
+        } else if(c=='\t')line+=' ';
+        else if(c>=32&&c!=127)line+=char(c);
+    }
+    if(!line.empty()&&lines<384)append_line();
+    if(!result.empty())result.pop_back();
+    return result;
+}
+
 struct AudioMetadata {
     std::string caption="Audio unknown";
+    std::string text;
     int samplerate=0,bitdepth=0;
     double duration=0;
 };
-static std::optional<AudioMetadata> read_metadata(int input,const std::atomic<bool>* cancel){
+
+// FFprobe compact output escapes literal separators and line breaks in tags.
+static std::vector<std::pair<std::string,std::string>> probe_fields(const std::string& data){
+    std::vector<std::pair<std::string,std::string>> fields;
+    std::string field;
+    const auto finish=[&]{
+        const size_t equals=field.find('=');
+        if(equals!=std::string::npos)
+            fields.emplace_back(lower(field.substr(0,equals)),field.substr(equals+1));
+        field.clear();
+    };
+    for(size_t i=0;i<data.size();++i){
+        char c=data[i];
+        if(c=='\\'&&i+1<data.size()){
+            c=data[++i];
+            if(c=='n')c='\n';
+            else if(c=='r')c='\r';
+            else if(c=='t')c='\t';
+            else if(c=='f'||c=='b')c=' ';
+            field+=c;
+        } else if(c=='|'||c=='\n')finish();
+        else field+=c;
+    }
+    finish();
+    return fields;
+}
+
+static constexpr const char* probe_tags=
+    "title,artist,album,album_artist,track,disc,date,year,genre,composer,performer,bpm,comment,description,copyright,lyrics,lyrics-eng,encoder";
+static std::optional<AudioMetadata> read_metadata(const std::string& path,int input,
+                                                  const std::atomic<bool>* cancel){
     AudioMetadata info;
-    auto result=capture({"ffprobe","-v","error","-select_streams","a:0",
-        "-protocol_whitelist","file,pipe","-format_whitelist",audio_formats,
-        "-show_entries","stream=codec_name,sample_rate,bits_per_raw_sample,bits_per_sample:format=duration",
-        "-of","default=noprint_wrappers=1",local_media_path},input,5s,cancel);
-    std::string codec,raw;int bits=0;
-    std::stringstream lines(result);std::string line;
-    while(std::getline(lines,line)){
-        size_t eq=line.find('=');if(eq==std::string::npos)continue;
-        std::string key=line.substr(0,eq),val=line.substr(eq+1);
+    const bool tracker=module_file(path);
+    if(tracker){
+        struct stat file{};
+        if(fstat(input,&file)!=0||file.st_size<=0||file.st_size>64*1024*1024)return std::nullopt;
+        std::istringstream response(capture({"/proc/self/exe","--module-info"},input,5s,cancel));
+        response.imbue(std::locale::classic());
+        TrackerInfo module;
+        if(response>>module.duration>>std::quoted(module.format)>>std::quoted(module.text)){
+            if(std::isfinite(module.duration)&&module.duration>0)info.duration=module.duration;
+            info.caption=std::move(module.format);
+            info.text=normalize_info(module.text);
+            return info;
+        }
+        if(cancelled(cancel))return std::nullopt;
+    }
+
+    const std::string entries="stream=codec_name,sample_rate,bits_per_raw_sample,bits_per_sample:"
+        "format=duration:format_tags="+std::string(probe_tags)+":stream_tags="+probe_tags;
+    std::vector<std::string> command={"ffprobe","-v","error","-select_streams","a:0",
+        "-show_entries",entries,"-of","compact=p=0:nk=0:escape=c"};
+    append_media_input(command,path,true);
+    const auto fields=probe_fields(capture(command,input,5s,cancel));
+    std::string codec;
+    int bits=0;
+    for(const auto& [key,value]:fields){
         try{
             if(key=="duration"){
-                const double seconds=std::stod(val);
+                const double seconds=std::stod(value);
                 if(std::isfinite(seconds))info.duration=std::max(0.,seconds);
             }
-            if(key=="codec_name")codec=val;
-            if(key=="sample_rate")info.samplerate=std::stoi(val);
-            if(key=="bits_per_raw_sample"&&val!="N/A")bits=std::stoi(val);
-            if(key=="bits_per_sample"&&val!="N/A"&&bits==0)bits=std::stoi(val);
-        }catch(...){}
+            if(key=="codec_name")codec=value;
+            if(key=="sample_rate")info.samplerate=std::stoi(value);
+            if(key=="bits_per_raw_sample"&&value!="N/A")bits=std::stoi(value);
+            if(key=="bits_per_sample"&&value!="N/A"&&bits==0)bits=std::stoi(value);
+        }catch(...) {}
     }
     if(codec.empty())return std::nullopt;
+    static constexpr std::array tags={
+        std::pair{"title","Title"},std::pair{"artist","Artist"},std::pair{"album","Album"},
+        std::pair{"album_artist","Album artist"},std::pair{"track","Track"},std::pair{"disc","Disc"},
+        std::pair{"date","Date"},std::pair{"year","Year"},std::pair{"genre","Genre"},
+        std::pair{"composer","Composer"},std::pair{"performer","Performer"},std::pair{"bpm","BPM"},
+        std::pair{"encoder","Encoder"},std::pair{"copyright","Copyright"},
+        std::pair{"comment","Comment"},std::pair{"description","Description"},
+        std::pair{"lyrics","Lyrics"},std::pair{"lyrics-eng","Lyrics"}
+    };
+    std::string details;
+    for(const auto& [tag,label]:tags){
+        const std::string key=std::string("tag:")+tag;
+        const auto found=std::find_if(fields.rbegin(),fields.rend(),[&](const auto& field){
+            return field.first==key&&!trim(field.second).empty();
+        });
+        if(found!=fields.rend())
+            details+=std::string(label)+": "+found->second.substr(0,8192)+'\n';
+    }
+    info.text=normalize_info(details);
+    if(tracker){info.caption="Tracker module";return info;}
     info.bitdepth=bits;
     std::ostringstream display;
     if(bits>0)display<<bits<<"-bit ";
-    else if(!codec.empty())display<<codec<<" / ";
+    else display<<codec<<" / ";
     if(info.samplerate>0){
-        double khz=info.samplerate/1000.;
+        const double khz=info.samplerate/1000.;
         if(info.samplerate%1000==0)display<<int(khz);
-        else {display<<std::fixed<<std::setprecision(1)<<khz;}
+        else display<<std::fixed<<std::setprecision(1)<<khz;
         display<<" kHz";
     }else display<<"unknown rate";
     info.caption=display.str();return info;
@@ -511,6 +641,7 @@ class Engine {
     std::atomic<bool> vinyl_enabled{false};
     bool adeclick_available=false;
     bool rubberband_available=false;
+    bool module_available=false;
     std::array<Biquad,10> left{},right{};
     std::array<int,11> old_levels{};
     bool old_enabled=false;
@@ -526,8 +657,10 @@ public:
         auto filters=capture({"ffmpeg","-hide_banner","-filters"});
         rubberband_available=filters.find("rubberband")!=std::string::npos;
         adeclick_available=filters.find("adeclick")!=std::string::npos;
+        module_available=capture({"ffmpeg","-hide_banner","-demuxers"}).find(" libopenmpt ")!=std::string::npos;
         return sdl.load();
     }
+    bool has_module_support() const{return module_available;}
     bool has_pitch_support() const{return rubberband_available;}
     bool has_vinyl_support() const{return adeclick_available;}
     int speed() const{return speed_percent.load();}
@@ -756,9 +889,9 @@ private:
         const double seek=track.seek;
         uint64_t decoded=0;
         std::ostringstream off;off<<std::fixed<<seek;
-        std::vector<std::string> args={"ffmpeg","-hide_banner","-loglevel","error","-nostdin",
-            "-ss",off.str(),"-protocol_whitelist","file,pipe","-format_whitelist",audio_formats,
-            "-i",local_media_path,"-vn","-sn","-dn"};
+        std::vector<std::string> args={"ffmpeg","-hide_banner","-loglevel","error","-nostdin","-ss",off.str()};
+        append_media_input(args,track.file,false,sample_rate);
+        args.insert(args.end(),{"-vn","-sn","-dn"});
         std::vector<std::string> stages;
         if(vinyl_enabled.load()&&adeclick_available)
             stages.push_back("adeclick=window=55:overlap=75:arorder=2:threshold=3:burst=2");
@@ -837,8 +970,8 @@ private:
         while(!stopping.load()){
             const LocalMedia input(file);
             uint64_t decoded=0;
-            if(input.get()>=0){
-                const auto metadata=read_metadata(input.get(),&stopping);
+            if(input.get()>=0&&(!module_file(file)||module_available)){
+                const auto metadata=read_metadata(file,input.get(),&stopping);
                 if(metadata)decoded=decode({index,file,*metadata,written,seek},input.get());
             }
             written+=decoded;
@@ -901,7 +1034,7 @@ struct Theme {
     unsigned long edge,shadow,metal,glass,cyan,bright,slot,low,accent,red,amber;
 };
 struct App {
-    enum VisualMode { VIS_SCOPE=0, VIS_SPECTRUM=1, VIS_SPECTROGRAM=2, VIS_VU=3, VIS_PHASE=4 };
+    enum VisualMode { VIS_SCOPE=0, VIS_SPECTRUM=1, VIS_SPECTROGRAM=2, VIS_VU=3, VIS_PHASE=4, VIS_INFO=5 };
     Display* d=nullptr;
     int screen=0;
     Window main=0,eq_win=0,list_win=0,focused=0;
@@ -944,6 +1077,10 @@ struct App {
     std::optional<std::pair<size_t,double>> resume;
     std::unordered_set<std::string> played_files;
     VisualMode visual_mode=VIS_SPECTRUM;
+    std::string info_text;
+    std::vector<std::string> info_lines;
+    int info_width=0;
+    Clock::time_point info_scroll_since{};
     std::array<float,24> level{},peak{};
     std::array<std::array<float,24>,160> spectrogram{};
     size_t spectrogram_pos=0;
@@ -1118,6 +1255,59 @@ struct App {
         XRectangle clip{short(x),short(y-16),static_cast<unsigned short>(width),20};
         XSetClipRectangles(d,gc,0,0,&clip,1,Unsorted);
         text(w,x-offset,y,label,color,text_width(label));
+        XSetClipMask(d,gc,None);
+    }
+    void set_visual_mode(VisualMode mode) {
+        visual_mode=mode;
+        if(mode==VIS_INFO)info_scroll_since=Clock::now();
+    }
+    void draw_info(Window w,int x,int y,int width,int height) {
+        if(width<=0||height<=0)return;
+        if(info_text!=current_meta.text||info_width!=width){
+            info_text=current_meta.text;
+            info_width=width;
+            info_lines.clear();
+            std::istringstream input(info_text);
+            for(std::string row;std::getline(input,row);){
+                size_t start=0;
+                while(start<row.size()){
+                    size_t end=start,last_space=std::string::npos;
+                    while(end<row.size()){
+                        size_t next=end+1;
+                        while(next<row.size()&&(static_cast<unsigned char>(row[next])&0xc0)==0x80)++next;
+                        if(end>start&&text_width(row.substr(start,next-start))>width)break;
+                        if(row[end]==' ')last_space=end;
+                        end=next;
+                    }
+                    if(end<row.size()&&last_space!=std::string::npos&&last_space>start)end=last_space;
+                    info_lines.push_back(row.substr(start,end-start));
+                    start=row.find_first_not_of(' ',end);
+                }
+                if(row.empty())info_lines.emplace_back();
+            }
+            info_scroll_since=Clock::now();
+        }
+        if(info_lines.empty()){
+            text(w,x,y+13,"No track information",t.txt,width);
+            return;
+        }
+        constexpr int line_height=16;
+        constexpr int pixels_per_second=20;
+        const int total=int(info_lines.size())*line_height;
+        const int period=total+line_height;
+        int offset=0;
+        if(total>height){
+            const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-info_scroll_since);
+            const auto cycle_ms=period*1000/pixels_per_second+1200;
+            offset=int(std::max<int64_t>(0,elapsed.count()%cycle_ms-1200)*pixels_per_second/1000);
+        }
+        XRectangle clip{short(x),short(y),static_cast<unsigned short>(width),static_cast<unsigned short>(height)};
+        XSetClipRectangles(d,gc,0,0,&clip,1,Unsorted);
+        for(int line_index=offset/line_height;line_index*line_height<offset+height;++line_index){
+            const size_t row=size_t(line_index)%(info_lines.size()+1);
+            if(row<info_lines.size())
+                text(w,x,y+line_index*line_height-offset+13,info_lines[row],t.txt,width);
+        }
         XSetClipMask(d,gc,None);
     }
     void outline(Window w,int x,int y,int width,int height,unsigned long c) {
@@ -1562,40 +1752,7 @@ struct App {
             (unsigned long long)(n/60),(unsigned long long)(n%60));
         return s;
     }
-    void draw_main(Window w) {
-        fill(w,0,0,mw,mh,t.bg);
-        header(w,mw,"chinAMP  /  Player");
-        const bool linked=docked[0]&&docked[1];
-        button(w,mw-217,3,140,20,
-               "@"+std::to_string(engine.output_rate()/1000)+" kHz",
-               engine.output_rate()!=STANDARD_RATE);
-        button(w,mw-69,3,62,20,linked?"Free":"Link",linked);
-        size_t shown=(engine.active()||engine.ended())&&playing_index<playlist.files.size()
-            ?playing_index:playlist.selected;
-        std::string track=playlist.files.empty()?"Add music from the playlist":
-            basename(playlist.files[std::min(shown,playlist.files.size()-1)]);
-        inset(w,13,34,mw-26,27);
-        scroll_text(w,22,53,track,t.txt,mw-44);
-
-        auto meters=engine.meter_snapshot();
-        if(!engine.active()||engine.is_paused())meters={0.f,0.f};
-        for(int i=0;i<2;i++){
-            // dBFS display, -48 dB -> zero, 0 dB -> full. Linear
-            // amplitude was barely visible on normal mastered music.
-            float v=std::clamp(float((20*std::log10(
-                std::max(1e-6f,meters[size_t(i)]))+48.0)/48.0),0.f,1.f);
-            vu_level[i]=v>vu_level[i]?v*.75f+vu_level[i]*.25f:
-                         v*.20f+vu_level[i]*.80f;
-            if(vu_level[i]>=vu_peak[i]){
-                vu_peak[i]=vu_level[i];vu_hold[size_t(i)]=28;
-            } else if(vu_hold[size_t(i)]>0)--vu_hold[size_t(i)];
-            else vu_peak[i]=std::max(vu_level[i],vu_peak[i]-0.012f);
-        }
-
-        int meter_w=28;
-        int viz_left=13,viz_top=67,viz_h=64;
-        int viz_w=std::max(180,mw-272-meter_w);
-        inset(w,viz_left,viz_top,viz_w,viz_h);
+    void draw_audio_visualizer(Window w,int viz_left,int viz_top,int viz_w,int viz_h) {
         for(int y=viz_top+7;y<viz_top+viz_h-4;y+=11)
             line(w,viz_left+4,y,viz_left+viz_w-4,y,t.low);
         auto samples=engine.sample_snapshot();
@@ -1693,11 +1850,49 @@ struct App {
                 fill(w,base_x,py,bw,2,t.cyan);
             }
         }
+    }
+    void draw_main(Window w) {
+        fill(w,0,0,mw,mh,t.bg);
+        header(w,mw,"chinAMP  /  Player");
+        const bool linked=docked[0]&&docked[1];
+        button(w,mw-217,3,140,20,
+               "@"+std::to_string(engine.output_rate()/1000)+" kHz",
+               engine.output_rate()!=STANDARD_RATE);
+        button(w,mw-69,3,62,20,linked?"Free":"Link",linked);
+        size_t shown=(engine.active()||engine.ended())&&playing_index<playlist.files.size()
+            ?playing_index:playlist.selected;
+        std::string track=playlist.files.empty()?"Add music from the playlist":
+            basename(playlist.files[std::min(shown,playlist.files.size()-1)]);
+        inset(w,13,34,mw-26,27);
+        scroll_text(w,22,53,track,t.txt,mw-44);
+
+        auto meters=engine.meter_snapshot();
+        if(!engine.active()||engine.is_paused())meters={0.f,0.f};
+        for(int i=0;i<2;i++){
+            // dBFS display, -48 dB -> zero, 0 dB -> full. Linear
+            // amplitude was barely visible on normal mastered music.
+            float v=std::clamp(float((20*std::log10(
+                std::max(1e-6f,meters[size_t(i)]))+48.0)/48.0),0.f,1.f);
+            vu_level[i]=v>vu_level[i]?v*.75f+vu_level[i]*.25f:
+                         v*.20f+vu_level[i]*.80f;
+            if(vu_level[i]>=vu_peak[i]){
+                vu_peak[i]=vu_level[i];vu_hold[size_t(i)]=28;
+            } else if(vu_hold[size_t(i)]>0)--vu_hold[size_t(i)];
+            else vu_peak[i]=std::max(vu_level[i],vu_peak[i]-0.012f);
+        }
+
+        int meter_w=28;
+        int viz_left=13,viz_top=67,viz_h=64;
+        int viz_w=std::max(180,mw-272-meter_w);
+        inset(w,viz_left,viz_top,viz_w,viz_h);
+        if(visual_mode==VIS_INFO)draw_info(w,viz_left+8,viz_top+20,viz_w-16,viz_h-23);
+        else draw_audio_visualizer(w,viz_left,viz_top,viz_w,viz_h);
 
         const char* vis_name = visual_mode==VIS_SCOPE ? "Scope" :
                                visual_mode==VIS_SPECTROGRAM ? "Spectrogram" :
                                visual_mode==VIS_VU ? "VU" :
-                               visual_mode==VIS_PHASE ? "Stereo phase" : "Spectrum";
+                               visual_mode==VIS_PHASE ? "Stereo phase" :
+                               visual_mode==VIS_INFO ? "Info" : "Spectrum";
         text(w,viz_left+8,viz_top+16,vis_name,t.dim,120);
 
         const int rx=viz_left+viz_w+13;
@@ -1919,6 +2114,11 @@ struct App {
     bool start_selected(double seek=-1,bool paused=false,bool fallback=true) {
         if(playlist.files.empty())return false;
         playlist.ensure_visible(visible());
+        if(module_file(playlist.files[playlist.selected])&&!engine.has_module_support()){
+            note="Module playback requires FFmpeg with libopenmpt";
+            warn_output("Module playback unavailable");
+            return false;
+        }
         if(seek<0)seek=resume&&resume->first==playlist.selected?resume->second:0.;
         resume.reset();
         ++loop_revision;
@@ -1998,6 +2198,7 @@ struct App {
         }
         playing_index=index;
         current_meta=track->metadata;
+        info_scroll_since=Clock::now();
     }
     void skip(int direction) {
         if(playlist.files.empty())return;
@@ -2014,7 +2215,7 @@ struct App {
         std::vector<std::string> command;
         if(exists_cmd("kdialog")){
             command={"kdialog","--getopenfilename",".",
-                "Audio and playlists (*.mp3 *.flac *.ogg *.opus *.wav *.aiff *.aif *.m4a *.aac *.wma *.mp4 *.ape *.wv *.m3u *.m3u8)",
+                picker_filter(),
                 "--multiple","--separate-output"};
         } else if(exists_cmd("zenity")){
             command={"zenity","--file-selection","--multiple","--separator=\n"};
@@ -2138,8 +2339,9 @@ struct App {
             start<<std::fixed<<std::setprecision(5)<<loop_a;
             duration<<std::fixed<<std::setprecision(5)<<(loop_b-loop_a);
             std::vector<std::string> args={"ffmpeg","-nostdin","-hide_banner","-loglevel","error","-y",
-                "-ss",start.str(),"-protocol_whitelist","file,pipe","-format_whitelist",audio_formats,
-                "-i",local_media_path,"-t",duration.str(),"-vn","-sn","-dn"};
+                "-ss",start.str()};
+            append_media_input(args,source);
+            args.insert(args.end(),{"-t",duration.str(),"-vn","-sn","-dn"});
             if(engine.vinyl()&&engine.has_vinyl_support())
                 args.insert(args.end(),{"-af","adeclick=window=55:overlap=75:arorder=2:threshold=3:burst=2"});
             args.insert(args.end(),{"-ac","2","-ar","44100","-c:a","pcm_s24le","-f","wav","/proc/self/fd/1"});
@@ -2181,7 +2383,7 @@ struct App {
                 return;
             }
             int vizw=std::max(180,mw-300);
-            if(y>=67&&y<=131&&x>=13&&x<=13+vizw){visual_mode=VisualMode((int(visual_mode)+1)%5);return;}
+            if(y>=67&&y<=131&&x>=13&&x<=13+vizw){set_visual_mode(VisualMode((int(visual_mode)+1)%(int(VIS_INFO)+1)));return;}
             if(y>=124&&y<142&&x>=mw-230&&x<mw-138) {
                 set_panel_visible(0,!show_eq);
                 return;
@@ -2295,6 +2497,10 @@ struct App {
     void key(Window w,XKeyEvent event) {
         KeySym k=XLookupKeysym(&event,0);
         if(k==XK_Escape){if(event.window==main)alive=false;return;}
+        if(k==XK_i||k==XK_I){
+            set_visual_mode(visual_mode==VIS_INFO?VIS_SPECTRUM:VIS_INFO);
+            return;
+        }
         if(w==list_win) {
             size_t show=visible();
             if(k==XK_Up&&playlist.selected>0)--playlist.selected;
@@ -2390,7 +2596,7 @@ struct App {
                     engine.set_speed(speed);
                     engine.set_vinyl(vinyl);
                     shuffle=random;
-                    visual_mode=VisualMode(std::clamp(visual,0,int(VIS_PHASE)));
+                    set_visual_mode(VisualMode(std::clamp(visual,0,int(VIS_INFO))));
                 }
             } else if(key=="eq"){
                 for(auto& gain:engine.eq){
@@ -2667,6 +2873,63 @@ static int self_test() {
         }
         std::cout<<"PASS: sample-exact stereo PCM through four track boundaries at "<<rate<<" Hz\n";
     }
+    if(const char* directory=std::getenv("CHINAMP_TRACK_INFO_FIXTURES")){
+        for(const char* name:{"tags.flac","tags.mp3"}){
+            const auto path=(fs::path(directory)/name).string();
+            const LocalMedia input(path);
+            const auto info=read_metadata(path,input.get(),nullptr);
+            if(!info||info->duration<=0||info->samplerate!=44100||
+               info->text.find("Title: Notes | take \\ 2")==std::string::npos||
+               info->text.find("Artist: Björk")==std::string::npos||
+               info->text.find("Comment: First line\n\nLast line")==std::string::npos){
+                std::cerr<<"Audio tags did not round trip from "<<name<<'\n';
+                return 27;
+            }
+        }
+
+        Engine test;
+        if(!test.backend_ready())return 28;
+        if(!test.has_module_support()){
+            std::cout<<"MP3 and FLAC tags passed. Tracker tests require FFmpeg with libopenmpt.\n";
+            return 77;
+        }
+        struct Fixture { const char* name; const char* text; int rate; };
+        for(const Fixture module:{
+            Fixture{"fixture.MOD","Opening instrument\n\nClosing instrument",STANDARD_RATE},
+            Fixture{"fixture.xm","XM instrument",MID_RATE},
+            Fixture{"fixture.s3m","S3M sample",HIGH_RATE}
+        }){
+            const auto path=(fs::path(directory)/module.name).string();
+            test.set_output_rate(module.rate);
+            if(!module_file(path)||!audio_file(path)||!test.test_output())return 29;
+            test.set_order({path},false);
+            test.stopping.store(false);
+            test.decode_thread=std::thread([&]{test.decode_order(0,path,0.);});
+            const auto deadline=Clock::now()+6s;
+            bool ready=false;
+            do {
+                {
+                    std::lock_guard<std::mutex> guard(test.pcm_lock);
+                    ready=test.stored>=size_t(module.rate);
+                }
+                if(!ready)std::this_thread::sleep_for(5ms);
+            } while(!ready&&Clock::now()<deadline&&!test.decoder_done.load());
+            std::vector<std::string> heard;
+            const auto track=test.take_track_change(heard);
+            std::vector<float> pcm(size_t(module.rate)/2);
+            test.render(pcm.data(),pcm.size());
+            test.stop();
+            if(!ready||!track||track->metadata.duration<=0||
+               track->metadata.text.find(module.text)==std::string::npos||
+               track->metadata.text.find("\n\n\n")!=std::string::npos||
+               std::none_of(pcm.begin(),pcm.end(),[](float s){return std::abs(s)>.005f;})){
+                std::cerr<<"Module playback or metadata failed for "<<module.name<<'\n';
+                return 30;
+            }
+            std::cout<<"PASS: "<<module.name<<" decoded stereo PCM and instrument text at "<<module.rate<<" Hz\n";
+        }
+        std::cout<<"PASS: MP3 and FLAC tag text including separators, Unicode and collapsed blank lines\n";
+    }
     const char* fixture=std::getenv("CHINAMP_LOOP_TEST_FILE");
     if(fixture){
         double boundary=find_matching_loop_end(fixture,0.,15.);
@@ -2686,6 +2949,14 @@ int main(int argc,char** argv) {
     if(!restrict_to_local_sockets()){
         std::cerr<<"Unable to restrict chinAMP to local sockets: "<<std::strerror(errno)<<"\n";
         return 1;
+    }
+    if(argc==2&&std::string(argv[1])=="--module-info"){
+        const auto info=read_tracker_info(STDIN_FILENO);
+        if(!info)return 1;
+        std::cout.imbue(std::locale::classic());
+        std::cout<<std::setprecision(17)<<info->duration<<' '<<std::quoted(info->format)<<' '
+                 <<std::quoted(info->text)<<'\n';
+        return std::cout?0:1;
     }
     if(argc==2&&std::string(argv[1])=="--self-test")return self_test();
     if(argc==2&&std::string(argv[1])=="--help") {

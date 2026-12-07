@@ -1,12 +1,12 @@
 cmake_minimum_required(VERSION 3.16)
-project(chinAMP VERSION 0.5.7 LANGUAGES CXX)
+project(chinAMP VERSION 0.6.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(X11 REQUIRED)
 find_package(Threads REQUIRED)
-add_executable(chinamp src/main.cpp)
+add_executable(chinamp src/main.cpp src/tracker_info.cpp)
 target_link_libraries(chinamp PRIVATE X11::X11 Threads::Threads ${CMAKE_DL_LIBS})
 target_compile_options(chinamp PRIVATE -Wall -Wextra -Wpedantic)
 install(TARGETS chinamp RUNTIME DESTINATION bin)
@@ -25,6 +25,13 @@ if(BASH_PROGRAM)
     set_tests_properties(gapless_playback PROPERTIES ENVIRONMENT "CHINAMP_PLAYER_BIN=$<TARGET_FILE:chinamp>")
     add_test(NAME local_security COMMAND "${BASH_PROGRAM}" "${CMAKE_SOURCE_DIR}/tests/test-hardening.sh")
     set_tests_properties(local_security PROPERTIES ENVIRONMENT "CHINAMP_PLAYER_BIN=$<TARGET_FILE:chinamp>")
+endif()
+
+find_program(PYTHON3_PROGRAM python3)
+if(BASH_PROGRAM AND PYTHON3_PROGRAM)
+    add_test(NAME tracker_playback_and_info COMMAND "${BASH_PROGRAM}" "${CMAKE_SOURCE_DIR}/tests/test-track-info.sh")
+    set_tests_properties(tracker_playback_and_info PROPERTIES
+        ENVIRONMENT "CHINAMP_PLAYER_BIN=$<TARGET_FILE:chinamp>" SKIP_RETURN_CODE 77)
 endif()
 
 # Optional integration test, with a real disposable X server.
