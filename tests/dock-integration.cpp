@@ -1,5 +1,8 @@
 // Run inside the same disposable X11 display as the player.
 #include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/keysym.h>
+#include <vector>
 #include <chrono>
 #include <iostream>
 #include <string>
@@ -62,6 +65,32 @@ static void click(Display* d,Window w,int x,int y){
     event.xbutton.y=y;
     XSendEvent(d,w,False,ButtonPressMask,&event);
     XFlush(d);
+}
+
+static std::pair<int,int> size(Display* d,Window window){
+    XWindowAttributes attrs{};
+    XGetWindowAttributes(d,window,&attrs);
+    return {attrs.width,attrs.height};
+}
+
+static void key(Display* d,Window window,KeySym symbol){
+    XEvent event{};
+    event.xkey.type=KeyPress;
+    event.xkey.display=d;
+    event.xkey.window=window;
+    event.xkey.keycode=XKeysymToKeycode(d,symbol);
+    XSendEvent(d,window,False,KeyPressMask,&event);
+    XFlush(d);
+}
+
+static std::vector<unsigned long> visualizer(Display* d,Window player){
+    auto* image=XGetImage(d,player,16,69,130,54,AllPlanes,ZPixmap);
+    if(!image)return {};
+    std::vector<unsigned long> pixels;
+    for(int y=0;y<image->height;++y)
+        for(int x=0;x<image->width;++x)pixels.push_back(XGetPixel(image,x,y));
+    XDestroyImage(image);
+    return pixels;
 }
 
 static bool check(bool ok,const char* description){
@@ -182,6 +211,50 @@ int main(){
         return viewable(d,dock_eq)&&named(d,main,"chinAMP - Playlist")==dock_list&&
                position(d,dock_list)==std::make_pair(x,y+470);
     }),"The EQ and its playlist join the player together")&&ok;
+    // Use the Info view so its pixels are stable with playback stopped.
+    const auto spectrum=visualizer(d,main);
+    key(d,main,XK_i);
+    if(!check(wait_for([&]{return visualizer(d,main)!=spectrum;}),
+              "The player switches independently to Info"))return 8;
+    const auto info=visualizer(d,main);
+    click(d,main,318,12);
+    Window scopes=0,dock_scopes=0;
+    if(!check(wait_for([&]{return (scopes=named(d,root,"chinAMP - Channel scopes"));}),
+              "Scopes button opens the floating panel"))return 9;
+    ok=check(size(d,scopes)==size(d,dock_eq)&&visualizer(d,main)==info,
+             "Floating scopes match the EQ size and preserve Info")&&ok;
+    move(d,scopes,x,y+213);
+    if(!check(wait_for([&]{return (dock_scopes=named(d,main,"chinAMP - Channel scopes"));}),
+              "Scopes snap into the slot above the EQ"))return 10;
+    auto has_scope_stack=[&]{
+        const auto [px,py]=position(d,main);
+        return size(d,dock_scopes)==size(d,dock_eq)&&
+               position(d,dock_scopes)==std::make_pair(px,py+213)&&
+               position(d,dock_eq)==std::make_pair(px,py+470)&&
+               position(d,dock_list)==std::make_pair(px,py+727);
+    };
+    ok=check(wait_for(has_scope_stack),"Scopes, EQ and playlist stack without overlap")&&ok;
+    move(d,main,x+20,y+12);
+    ok=check(has_scope_stack(),"Scopes move with the same native player window")&&ok;
+    key(d,main,XK_c);
+    ok=check(wait_for([&]{
+        const auto [px,py]=position(d,main);
+        return !viewable(d,dock_scopes)&&position(d,dock_eq)==std::make_pair(px,py+213);
+    }),"Hiding scopes closes the slot")&&ok;
+    key(d,main,XK_c);
+    ok=check(wait_for([&]{return viewable(d,dock_scopes)&&has_scope_stack();}),
+             "Showing scopes restores its slot")&&ok;
+    ok=check(wait_for([&]{return visualizer(d,main)==info;}),
+             "Toggling scopes keeps Info selected")&&ok;
+    click(d,dock_scopes,548,12);
+    ok=check(wait_for([&]{return viewable(d,scopes)&&!viewable(d,dock_scopes)&&viewable(d,dock_eq);}),
+             "Float detaches just the scopes")&&ok;
+    click(d,main,548,12);
+    ok=check(wait_for([&]{return viewable(d,dock_scopes)&&has_scope_stack();}),
+             "Link also docks the scopes")&&ok;
+    click(d,main,548,12);
+    ok=check(wait_for([&]{return viewable(d,scopes)&&viewable(d,eq)&&viewable(d,playlist);}),
+             "Free detaches the scopes, EQ and playlist")&&ok;
     XCloseDisplay(d);
     return ok?0:5;
 }

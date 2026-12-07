@@ -15,6 +15,7 @@ chinamp-state 1
 audio 192000 63 1 0 0 0 1 4
 eq -2 1 2 3 0 0 0 0 0 0 0
 panels 1 1 1 1 1 1
+scopes 1 1 120 580
 windows 64 80 520 190 120 298 520 257 650 85 520 360
 scroll 0
 track 1 3.5 "$scratch/second.wav"
@@ -36,6 +37,7 @@ xvfb-run -a -s '-screen 0 1280x1024x24' bash -c '
 grep -Fx 'audio 96000 63 1 0 0 0 1 4' "$state"
 grep -Fx 'eq -2 1 2 3 0 0 0 0 0 0 0' "$state"
 grep -Fx 'gap 1' "$state"
+grep -Fx 'scopes 1 1 120 580' "$state"
 grep -Fx 'panels 1 1 1 1 1 1' "$state"
 grep -Fx 'loop 1 1 1 6 0' "$state"
 grep -Fx "played \"$scratch/first.wav\"" "$state"

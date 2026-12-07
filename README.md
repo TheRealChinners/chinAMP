@@ -1,12 +1,12 @@
-# chinAMP 0.6.1 for Linux
+# chinAMP 0.6.2 for Linux
 
-Small, independently written, three-panel audio player inspired by the *layout* of classic Winamp. This is **not** a port or distribution of Winamp source, executable code or skins. Original code is provided under this project's MIT licence; third-party tools and their owners are credited in `THIRD_PARTY.md`.
+Small, independently written, audio player inspired by the *layout* of classic Winamp. This is **not** a port or distribution of Winamp source, executable code or skins. Original code is provided under this project's MIT licence; third-party tools and their owners are credited in `THIRD_PARTY.md`.
 
 **AI-generated software.** OpenAI Codex generated and modified chinAMP's source code.
 
 ## Docking
 
-Click **Link** to put the equalizer below the player and the playlist on the right. You can also drag panels into place in any order. The EQ attaches below the player. The playlist can attach to the player on its right or below it, or below a floating EQ. If you dock the EQ after docking the playlist below the player, the playlist moves down to make room. Each attached group shares one native window. Use **Float** on a panel to detach it, or **Free** on the player to release both panels from the player.
+Click **Link** to put the equalizer below the player and the playlist on the right. You can also drag panels into place in any order. The EQ attaches below the player. The playlist can attach to the player on its right or below it, or below a floating EQ. If you dock the EQ after docking the playlist below the player, the playlist moves down to make room. Drag **Channel scopes** to the player’s lower edge to dock it between the player and EQ. The panel takes the EQ’s size, and the waveforms fit inside that space as the channel count changes. **Link** docks it with the EQ and playlist. Attached panels move together in one native window. Use **Float** to detach a panel, or **Free** to detach all of them.
 
 ## chinAMP skin
 
@@ -25,9 +25,9 @@ The player, equalizer and playlist use a dark purple palette. The player highlig
 - **Vinyl:** optional conservative, hard-coded de-click filter (`adeclick=window=55:overlap=75:arorder=2:threshold=3:burst=2`) for short impulse clicks in recordings. This is *repair*, not an artificial vinyl crackle effect. It is not guaranteed to remove all surface noise and can soften some transients. Requires a system FFmpeg build with `adeclick` enabled.
 - **A/B loops:** Playlist window has **Set A**, **Set B**, **Loop**, **Find B** and **WAV** buttons. Mark two points from the playing track; turn on **Loop** to repeat. Playback looping currently **restarts the FFmpeg decoder**, with an audible gap possible; it is *not gapless* or sample-accurate. **Find B** uses a bounded 8 kHz mono waveform-comparison search to suggest a similar-sounding boundary 2–16 seconds after A; it is a heuristic, **not** automatic BPM, beat-grid or downbeat detection. Manually check the result.
 - **WAV export:** the marked A–B segment exports asynchronously to `~/Music/chinAMP Loops/` as a **stereo 44.1 kHz 24-bit PCM WAV**. The exported source is at **original speed/pitch**, not the current playback adjustments. If **Vinyl** is enabled, its de-click filter also processes the export. Existing filenames receive numbered suffixes and are not overwritten. An actual X11 GUI A/B→WAV export test is included.
-- **Less bass-dominated spectrogram:** still logarithmic in frequency, with a gentle high-frequency tilt, darker floor and slower time history (~65 ms per column) so the tiny display retains more of the vocals/treble. Click the visualizer to cycle Scope → Spectrum → Spectrogram → VU → Stereo phase → Info → Channel scopes.
+- **Less bass-dominated spectrogram:** still logarithmic in frequency, with a gentle high-frequency tilt, darker floor and slower time history (~65 ms per column) so the tiny display retains more of the vocals/treble. Click the visualizer to cycle Scope → Spectrum → Spectrogram → VU → Stereo phase → Info.
 - **Scrolling Info:** Press **I** to switch between Info and Spectrum, or click the visualizer to cycle to Info. Info shows module instrument and sample names and any song message. For MP3, FLAC and other tagged audio it shows fields such as title, artist, album, comment and lyrics when present. Long lines wrap and scroll vertically. Consecutive blank lines become a single blank line.
-- **Channel scopes.** Press **C** to open or close the scopes window. It shows actual waveforms from the tracker pattern channels or the source audio channels of formats such as MP3 and FLAC. The grid adapts to the channel count and balances partially filled rows. It displays up to 32 channels at once and shows the source total when there are more. The scopes follow the source position before EQ and other audio effects.
+- **Channel scopes.** Click **Scopes** in the player header or press **C** to show or hide the panel. Its visibility and dock position are saved separately from the player’s visualizer mode. It shows waveforms from the tracker pattern channels or the source audio channels of formats such as MP3 and FLAC. The grid adapts to the channel count and balances partially filled rows. It displays up to 32 channels at once and shows the source total when there are more. The scopes follow the source position before EQ and other audio effects.
 - **Source format:** source bit-depth (when meaningful and available) and source sampling rate (e.g. `24-bit / 44.1 kHz`) shown under the time counter. For lossy formats, a codec name appears instead of inventing a PCM bit depth.
 - Corrected the volume hitbox to match the drawn slider. Preserved post-EQ stereo VU bars and peak hold.
 
@@ -49,7 +49,7 @@ Download the [official appimagetool AppImage](https://github.com/AppImage/appima
 ```bash
 chmod +x "$HOME/Downloads/appimagetool-x86_64.AppImage"
 APPIMAGETOOL="$HOME/Downloads/appimagetool-x86_64.AppImage" ./scripts/build-appimage.sh
-./dist/chinAMP-0.6.1-x86_64.AppImage "$HOME/Music"
+./dist/chinAMP-0.6.2-x86_64.AppImage "$HOME/Music"
 ```
 
 The pipeline builds, runs the configured tests, stages the desktop entry and icon, and smoke-tests the AppImage. You can pass an output directory as its first argument. Run the full suite with `ctest --test-dir build-appimage --output-on-failure`. Install `xvfb` and `xauth` before configuring to include the X11 integration tests.

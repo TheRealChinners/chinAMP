@@ -50,21 +50,23 @@ int main(){
     if(!display)return 1;
     XSetErrorHandler(ignore_closed_window);
     const Window root=DefaultRootWindow(display);
-    Window player=0,equalizer=0,playlist=0;
+    Window player=0,equalizer=0,playlist=0,scopes=0;
     for(int attempt=0;attempt<100;++attempt){
         player=find_visible(display,root,"chinAMP - Player");
         equalizer=player?find_visible(display,player,"chinAMP - Equalizer"):0;
         playlist=player?find_visible(display,player,"chinAMP - Playlist"):0;
-        if(player&&equalizer&&playlist)break;
+        scopes=player?find_visible(display,player,"chinAMP - Channel scopes"):0;
+        if(player&&equalizer&&playlist&&scopes)break;
         std::this_thread::sleep_for(100ms);
     }
-    if(!player||!equalizer||!playlist){
+    if(!player||!equalizer||!playlist||!scopes){
         std::cerr<<"Saved dock layout did not return\n";
         return 2;
     }
     const auto [x,y]=origin(display,player);
-    if(x!=65||y!=81||origin(display,equalizer)!=std::make_pair(x,y+190)||
-       origin(display,playlist)!=std::make_pair(x,y+447)){
+    if(x!=65||y!=81||origin(display,scopes)!=std::make_pair(x,y+190)||
+       origin(display,equalizer)!=std::make_pair(x,y+447)||
+       origin(display,playlist)!=std::make_pair(x,y+704)){
         std::cerr<<"Saved panel positions did not return\n";
         return 3;
     }
